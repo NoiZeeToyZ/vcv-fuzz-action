@@ -72,12 +72,12 @@ char* osdialog_file(osdialog_file_action, const char*, const char*, osdialog_fil
 int osdialog_color_picker(osdialog_color*, int) { return 0; }
 }
 static bool gUi = false;
-static bool gThreads = false;   // FUZZ_THREADS=1: audio thread + UI thread at once (built with ThreadSanitizer)
 static bool gHostile = true;   // FUZZ_HOSTILE=0: clean inputs the whole run (no NaN / Inf / 1e9 on inputs)
 
 static const float RATES[] = {11025.f, 22050.f, 44100.f, 48000.f, 88200.f, 96000.f, 192000.f, 384000.f, 768000.f};
 static const int NRATES = sizeof(RATES) / sizeof(RATES[0]);
 
+static bool gThreads = false;   // FUZZ_THREADS=1: audio thread + UI thread at once (built with ThreadSanitizer)
 // the last actions, printed if the module dies (signal / sanitizer)
 static char gLast[40][120];
 static int gLastN = 0;
@@ -87,6 +87,8 @@ static void note(const char* fmt, ...) {
 	va_start(ap, fmt);
 	vsnprintf(gLast[gLastN % 40], sizeof(gLast[0]), fmt, ap);
 	va_end(ap);
+	// threads mode: also log every action as it happens; a deadlocked child can't print its last actions when killed
+	if (gThreads) { fprintf(stderr, "  . %s\n", gLast[gLastN % 40]); fflush(stderr); }
 	gLastN++;
 }
 static void dumpLast() {
@@ -564,13 +566,22 @@ int main(int argc, char** argv) {
 			catch (std::exception& e) { dumpLast(); fprintf(stderr, "C++ exception: %s\n", e.what()); rc = 5; }
 			_exit(rc);
 		}
+		// watchdog: the child's own alarm can't fire if it is stuck in a lock (a deadlock; ThreadSanitizer also defers
+		// signals while a thread is blocked), so the parent kills it 30 s after the time limit
 		int st = 0;
-		waitpid(pid, &st, 0);
+		bool killed = false;
+		for (int64_t waited = 0; ; waited += 100) {
+			pid_t r = waitpid(pid, &st, WNOHANG);
+			if (r == pid || r < 0) break;
+			if (!killed && waited > (int64_t) (timeoutSec + 30) * 1000) { kill(pid, SIGKILL); killed = true; }
+			usleep(100000);
+		}
 		if (WIFEXITED(st) && WEXITSTATUS(st) == 0) { printf("PASS %s\n", model->slug.c_str()); pass++; }
 		else if (WIFEXITED(st) && WEXITSTATUS(st) == 6) printf("SKIP %s (the UI could not start: X display)\n", model->slug.c_str());
 		else {
 			const char* why = "crash";
-			if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) why = "timeout";
+			if (killed) why = "hang, killed by the watchdog: a deadlock?";
+			else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) why = "timeout";
 			else if (WIFEXITED(st) && WEXITSTATUS(st) == 3) why = "NaN out with clean inputs";
 			else if (WIFEXITED(st) && WEXITSTATUS(st) == 4) why = "bad output channel count";
 			else if (WIFEXITED(st) && WEXITSTATUS(st) == 5) why = "C++ exception";
