@@ -21,7 +21,7 @@ finish() {   # $1 = pass | fail | error, $2 = one-line reason (error only)
 	[[ "$SEED" =~ ^[0-9]{1,19}$ ]] || SEED=""   # never echo an unvalidated input into outputs / the summary
 	SDKV=$(printf %s "${SDKV:-}" | tr -cd '0-9.' | cut -c1-12); SAMPLES=$(printf %s "${SAMPLES:-}" | tr -cd '0-9' | cut -c1-9)
 	UI=$(printf %s "${UI:-}" | tr -cd 'a-z' | cut -c1-8); HOSTILE=$(printf %s "${HOSTILE:-}" | tr -cd 'a-z' | cut -c1-8)
-	THREADS=$(printf %s "${THREADS:-}" | tr -cd 'a-z' | cut -c1-8)
+	THREADS=$(printf %s "${THREADS:-}" | tr -cd 'a-z' | cut -c1-8); PATCH=$(printf %s "${PATCH:-}" | tr -cd 'a-z' | cut -c1-8)
 	out result "$1"; out passed "$PASSED"; out failed "$FAILED"; out seed "$SEED"; out logs "$L"
 	write_summary "$1" "${2:-}" > "$L/summary.md"
 	rm -f "$L/h.tsv" "$L/u.tsv" "$L/t.tsv"
@@ -36,7 +36,7 @@ clean() { LC_ALL=C tr -cd '\11\12\40-\176' | sed 's/\t/    /g' | cut -c1-300 | s
 write_summary() {
 	echo "### VCV Rack fuzz: \`$SLUG\` — $( [ "$1" = pass ] && echo "✅ all $PASSED passed" || { [ "$1" = fail ] && echo "❌ $FAILED failed, $PASSED passed" || echo "⚠️ could not run"; } )"
 	echo
-	echo "Rack SDK $SDKV · $SAMPLES samples per module · seed \`$SEED\` · UI pass: $UI · NaN/Inf inputs: $HOSTILE · threads (TSan): ${THREADS:-false} · clang + ASan + UBSan"
+	echo "Rack SDK $SDKV · $SAMPLES samples per module · seed \`$SEED\` · UI pass: $UI · NaN/Inf inputs: $HOSTILE · patch pass: ${PATCH:-true} · threads (TSan): ${THREADS:-false} · clang + ASan + UBSan"
 	echo
 	if [ "$1" = error ]; then
 		echo "**Error:** $(printf '%s' "$2" | clean)"; echo
@@ -83,6 +83,8 @@ UI="${FZ_UI:-true}"
 [[ "$UI" =~ ^(true|false)$ ]] || die "ui must be true or false"
 HOSTILE="${FZ_HOSTILE:-false}"
 [[ "$HOSTILE" =~ ^(true|false)$ ]] || die "hostile-inputs must be true or false"
+PATCH="${FZ_PATCH:-true}"
+[[ "$PATCH" =~ ^(true|false)$ ]] || die "patch must be true or false"
 THREADS="${FZ_THREADS:-false}"
 [[ "$THREADS" =~ ^(true|false)$ ]] || die "threads must be true or false"
 TIMEOUT="${FZ_TIMEOUT:-600}"
@@ -173,7 +175,7 @@ tail -15 "$L/build.log"; echo "::endgroup::"
 
 export ASAN_OPTIONS="abort_on_error=1:halt_on_error=1:detect_leaks=0:alloc_dealloc_mismatch=0:detect_stack_use_after_return=1:symbolize=1"
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1:report_error_type=1:suppressions=$SUPP"
-export FUZZ_TIMEOUT="$TIMEOUT" FUZZ_HOSTILE=$( [ "$HOSTILE" = true ] && echo 1 || echo 0 )
+export FUZZ_PATCH=$( [ "$PATCH" = true ] && echo 1 || echo 0 ) FUZZ_TIMEOUT="$TIMEOUT" FUZZ_HOSTILE=$( [ "$HOSTILE" = true ] && echo 1 || echo 0 )
 
 # ---- headless pass ----
 echo "::group::fuzz $SLUG (headless)"

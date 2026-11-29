@@ -74,6 +74,7 @@ int osdialog_color_picker(osdialog_color*, int) { return 0; }
 }
 static bool gUi = false;
 static bool gHostile = true;   // FUZZ_HOSTILE=0: clean inputs the whole run (no NaN / Inf / 1e9 on inputs)
+static bool gPatch = true;   // FUZZ_PATCH=0: no patch pass (module with partners, expanders, cables)
 
 static const float RATES[] = {11025.f, 22050.f, 44100.f, 48000.f, 88200.f, 96000.f, 192000.f, 384000.f, 768000.f};
 static const int NRATES = sizeof(RATES) / sizeof(RATES[0]);
@@ -301,6 +302,18 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 					if (e == 0) v = lo;
 					else if (e == 1) v = hi;
 					else if (e == 2 && f.pick(2)) v = def;
+					else if (e == 3 && pq && f.pick(3) == 0) {   // a value typed into the param's text field, odd ones too
+						static const char* typed[] = {"nan", "inf", "-inf", "1e39", "-1e39", "abc", "", "0", "-0", "99999999"};
+						const char* t = typed[f.pick(10)];
+						note("frame %lld param %d typed \"%s\"", (long long) frame, i, t);
+						pq->setDisplayValueString(t);
+						continue;
+					}
+					else if (e == 4 && f.hostile && f.pick(2) == 0) {   // a raw odd value, as from a damaged patch file
+						static const float odd[] = {NAN, INFINITY, -INFINITY, 1e39f, -1e39f};
+						v = odd[f.pick(5)];
+						if (std::isfinite(v) && f.pick(2)) v = hi + (hi - lo) * 10.f;
+					}
 					m->params[i].setValue(v);
 					note("frame %lld param %d = %g", (long long) frame, i, v);
 				}
@@ -401,6 +414,148 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 	}
 	APP->engine->removeModule(m);
 	delete m;
+	return 0;
+}
+
+// Patch pass (headless, FUZZ_PATCH=1, default on): the module in a small patch, as in a real rack. Partners from the same
+// plugin (similar slugs first, so expanders find their mates, then random ones and a copy of itself) sit to its left and
+// right with Rack's expander links (pointers + message flips, as the engine does), and cables run between them and back
+// into the module itself. Actions: knobs on any module, cables added / removed (with onPortChange), sides swapped, a
+// partner removed (its links cleared first, as Engine::removeModule does) or replaced, a copy pasted (toJson -> fromJson),
+// reset / randomize / bypass, sample-rate changes for all. Memory errors and UB count; NaN outputs don't (inputs here come
+// from other modules).
+struct PatchCable { engine::Module* om; int o; engine::Module* im; int i; };
+static void linkLR(engine::Module* l, engine::Module* r) {
+	if (l) { l->rightExpander.moduleId = r ? r->id : -1; l->rightExpander.module = r; }
+	if (r) { r->leftExpander.moduleId = l ? l->id : -1; r->leftExpander.module = l; }
+}
+static void flipMessages(engine::Module* m) {   // what the engine does after each frame
+	for (engine::Module::Expander* x : {&m->leftExpander, &m->rightExpander})
+		if (x->messageFlipRequested) { std::swap(x->producerMessage, x->consumerMessage); x->messageFlipRequested = false; }
+}
+static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
+	Fuzz f(seed ^ 0x51ed270b2ad3ULL);
+	plugin::Plugin* pl = model->plugin;
+	std::vector<plugin::Model*> mates, others;
+	std::string a = model->slug;
+	for (plugin::Model* x : pl->models) {
+		std::string b = x->slug;
+		bool similar = x != model && (b.compare(0, a.size(), a) == 0 || a.compare(0, b.size(), b) == 0 ||
+		                              (a.size() >= 4 && b.size() >= 4 && a.compare(0, 4, b, 0, 4) == 0));
+		(similar ? mates : others).push_back(x);
+	}
+	std::vector<plugin::Model*> partners(mates.begin(), mates.begin() + std::min<size_t>(mates.size(), 4));
+	for (int k = 0; k < 2 && !others.empty(); k++) partners.push_back(others[f.pick((int) others.size())]);
+	partners.push_back(model);   // duplicate (same model side by side)
+	int64_t perPartner = std::max<int64_t>(2000, samples / 4 / (int64_t) partners.size());
+	float sr = 48000.f;
+	for (plugin::Model* pm : partners) {
+		note("patch: %s with %s", model->slug.c_str(), pm->slug.c_str());
+		engine::Module* m = model->createModule();
+		engine::Module* q = pm->createModule();
+		APP->engine->addModule(m);
+		APP->engine->addModule(q);
+		std::vector<engine::Module*> mods = {m, q};
+		bool qRight = f.pick(2);
+		if (qRight) linkLR(m, q); else linkLR(q, m);
+		std::vector<PatchCable> cables;
+		auto portEvent = [](engine::Module* mod, int i, bool on) {
+			engine::Module::PortChangeEvent e; e.connecting = on; e.type = engine::Port::INPUT; e.portId = i; mod->onPortChange(e);
+		};
+		auto addCable = [&]() {
+			if (mods.size() < 2) return;
+			engine::Module* om = mods[f.pick((int) mods.size())]; engine::Module* im = mods[f.pick((int) mods.size())];
+			if (om->outputs.empty() || im->inputs.empty()) return;
+			int o = f.pick((int) om->outputs.size()), i = f.pick((int) im->inputs.size());
+			for (PatchCable& c : cables) if (c.im == im && c.i == i) return;   // one cable per input, as in Rack
+			cables.push_back({om, o, im, i});
+			portEvent(im, i, true);
+			note("patch: cable %s out %d -> %s in %d", om == m ? "A" : "B", o, im == m ? "A" : "B", i);
+		};
+		for (int k = 0; k < 4; k++) addCable();
+		for (int64_t frame = 0, next = 0; frame < perPartner; frame++) {
+			if (frame >= next) {
+				next = frame + 32 + f.pick(512);
+				int what = f.pick(100);
+				engine::Module* t = mods[f.pick((int) mods.size())];
+				if (what < 35 && !t->params.empty()) {
+					int i = f.pick((int) t->params.size());
+					engine::ParamQuantity* pq = t->getParamQuantity(i);
+					float lo = pq ? pq->minValue : 0.f, hi = pq ? pq->maxValue : 1.f;
+					float v = (float) (lo + (hi - lo) * f.uni());
+					if (f.pick(8) == 0) v = f.pick(2) ? lo : hi;
+					t->params[i].setValue(v);
+				}
+				else if (what < 50) addCable();
+				else if (what < 60 && !cables.empty()) {
+					int c = f.pick((int) cables.size());
+					PatchCable pc = cables[c];
+					cables.erase(cables.begin() + c);
+					pc.im->inputs[pc.i].setChannels(0);
+					portEvent(pc.im, pc.i, false);
+					note("patch: cable removed");
+				}
+				else if (what < 66 && mods.size() == 2) {   // move: the partner to the other side
+					qRight = !qRight;
+					m->leftExpander.module = m->rightExpander.module = NULL; m->leftExpander.moduleId = m->rightExpander.moduleId = -1;
+					q->leftExpander.module = q->rightExpander.module = NULL; q->leftExpander.moduleId = q->rightExpander.moduleId = -1;
+					if (qRight) linkLR(m, q); else linkLR(q, m);
+					note("patch: partner moved to the %s", qRight ? "right" : "left");
+				}
+				else if (what < 72 && mods.size() == 2) {   // remove the partner, as Engine::removeModule does
+					note("patch: partner removed");
+					for (size_t c = 0; c < cables.size();) {
+						if (cables[c].om == q || cables[c].im == q) {
+							if (cables[c].im == m) { m->inputs[cables[c].i].setChannels(0); portEvent(m, cables[c].i, false); }
+							cables.erase(cables.begin() + c);
+						}
+						else c++;
+					}
+					if (m->leftExpander.module == q) { m->leftExpander.module = NULL; m->leftExpander.moduleId = -1; }
+					if (m->rightExpander.module == q) { m->rightExpander.module = NULL; m->rightExpander.moduleId = -1; }
+					APP->engine->removeModule(q);
+					delete q;
+					q = NULL;
+					mods.pop_back();
+				}
+				else if (what < 76 && mods.size() == 1) {   // a new partner (same model) put back next to it
+					q = pm->createModule();
+					APP->engine->addModule(q);
+					mods.push_back(q);
+					if (qRight) linkLR(m, q); else linkLR(q, m);
+					note("patch: partner added again");
+				}
+				else if (what < 82) {   // copy / paste: the module's state into the partner if it is the same model, else itself
+					engine::Module* dst = (mods.size() == 2 && q->model == m->model) ? q : m;
+					note("patch: paste state into %s", dst == m ? "A" : "B");
+					json_t* j = m->toJson();
+					dst->fromJson(j);
+					json_decref(j);
+				}
+				else if (what < 86) { note("patch: reset"); APP->engine->resetModule(t); }
+				else if (what < 90) { note("patch: randomize"); APP->engine->randomizeModule(t); }
+				else if (what < 93) { bool b = !t->isBypassed(); note("patch: bypass %d", (int) b); APP->engine->bypassModule(t, b); }
+				else {
+					sr = RATES[f.pick(NRATES)];
+					note("patch: sample rate %.0f", sr);
+					for (engine::Module* x : mods) {
+						engine::Module::SampleRateChangeEvent e; e.sampleRate = sr; e.sampleTime = 1.f / sr; x->onSampleRateChange(e);
+					}
+				}
+			}
+			engine::Module::ProcessArgs pa;
+			pa.sampleRate = sr; pa.sampleTime = 1.f / sr; pa.frame = frame;
+			for (engine::Module* x : mods) { if (x->isBypassed()) x->processBypass(pa); else x->process(pa); }
+			for (PatchCable& c : cables) {   // cables carry values to the next frame, as in Rack
+				int ch = c.om->outputs[c.o].getChannels();
+				c.im->inputs[c.i].setChannels(ch);
+				for (int k = 0; k < ch; k++) c.im->inputs[c.i].setVoltage(c.om->outputs[c.o].getVoltage(k), k);
+			}
+			for (engine::Module* x : mods) flipMessages(x);
+		}
+		for (engine::Module* x : mods) { x->leftExpander.module = x->rightExpander.module = NULL; }
+		for (engine::Module* x : mods) { APP->engine->removeModule(x); delete x; }
+	}
 	return 0;
 }
 
@@ -531,6 +686,7 @@ int main(int argc, char** argv) {
 	gUi = getenv("FUZZ_UI") && atoi(getenv("FUZZ_UI"));
 	if (getenv("FUZZ_HOSTILE") && !atoi(getenv("FUZZ_HOSTILE"))) gHostile = false;
 	gThreads = getenv("FUZZ_THREADS") && atoi(getenv("FUZZ_THREADS"));
+	if (getenv("FUZZ_PATCH") && !atoi(getenv("FUZZ_PATCH"))) gPatch = false;
 	if (getenv("FUZZ_RACK_SYSTEM")) asset::systemDir = getenv("FUZZ_RACK_SYSTEM");   // Rack's res/ (fonts, ComponentLibrary)
 
 	random::init();
@@ -601,7 +757,10 @@ int main(int argc, char** argv) {
 			alarm(timeoutSec);
 			if (gUi) uiSetup();   // one window per child (an X connection must not be shared across fork)
 			int rc = 0;
-			try { rc = gThreads ? fuzzThreads(model, samples, s) : fuzzOne(model, samples, s); }
+			try {
+				rc = gThreads ? fuzzThreads(model, samples, s) : fuzzOne(model, samples, s);
+				if (rc == 0 && !gThreads && !gUi && gPatch) rc = fuzzPatch(model, samples, s);
+			}
 			catch (std::exception& e) { dumpLast(); fprintf(stderr, "C++ exception: %s\n", e.what()); rc = 5; }
 			_exit(rc);
 		}

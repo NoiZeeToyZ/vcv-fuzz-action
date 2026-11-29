@@ -31,6 +31,10 @@ inputs:
     description: 'Strict mode: NaN, Inf and +-1e9 V into inputs after the first 40 % of each run, and integer wrap / negative shift / NaN-to-int count as failures: true or false.'
     required: false
     default: 'false'
+  patch:
+    description: 'Headless pass also puts each module in small patches: partners from the same plugin left / right (expanders), cables between them, paste, remove / re-add: true or false.'
+    required: false
+    default: 'true'
   threads:
     description: 'Also run a ThreadSanitizer pass (audio thread + UI thread at once); memory-corrupting races fail, word-sized ones warn: true or false.'
     required: false
@@ -81,6 +85,7 @@ runs:
         FZ_TIMEOUT: ${{ inputs.timeout }}
         FZ_HOSTILE: ${{ inputs.hostile-inputs }}
         FZ_THREADS: ${{ inputs.threads }}
+        FZ_PATCH: ${{ inputs.patch }}
         FZ_UBSAN_SUPP: ${{ inputs.ubsan-suppressions }}
       run: bash "$GITHUB_ACTION_PATH/run.sh"
     - name: Upload fuzz logs
