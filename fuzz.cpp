@@ -426,7 +426,12 @@ static int fuzzThreads(plugin::Model* model, int64_t samples, uint64_t seed) {
 	// the UI pass); the real overlap of the two threads is what matters here, not the sample count
 	std::atomic<bool> stop(false);
 	Context* ctx = contextGet();   // APP is per thread (thread_local): give the audio thread the same context, as Rack does
-	std::thread audio([&]() { contextSet(ctx); while (!stop) APP->engine->stepBlock(64); });
+	// pace it like an audio callback (a real driver waits between blocks): a tight loop would hold the engine's shared
+	// lock almost all the time and starve the UI thread's exclusive engine calls (reset, sample rate, ...)
+	std::thread audio([&]() {
+		contextSet(ctx);
+		while (!stop) { APP->engine->stepBlock(64); std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+	});
 	bool gone = false;
 	int64_t actions = samples / 256 < 20 ? 20 : samples / 256;
 	for (int64_t k = 0; k < actions; k++) {
