@@ -1,4 +1,6 @@
-# Module Fuzzer for VCV Rack (GitHub Action)
+# Fuzzy Wuzzy Bear
+
+**The module fuzzer for VCV Rack** (GitHub Action; until v1.2 listed as *Module Fuzzer for VCV Rack*).
 
 Fuzz **every module** of your VCV Rack 2 plugin on every push: the plugin is built with **clang + AddressSanitizer +
 UBSan**, then each module gets thousands of random actions in its own process: knob moves (including exact
