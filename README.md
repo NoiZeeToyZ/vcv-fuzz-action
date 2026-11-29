@@ -9,23 +9,73 @@ browser preview with no module, knob drags, scrolls, keys, right-click menus and
 A crash, memory error, undefined behaviour, hang, or a NaN on an output while the inputs are clean fails the job. The
 job summary shows a table per module and the crash details; the seed is printed, so any failure replays exactly.
 
-## Usage
+## Quick start (5 minutes)
+
+1. In your plugin's GitHub repo, create the file **`.github/workflows/fuzz.yml`** (on github.com: **Add file → Create new
+   file**, type that path as the name).
+2. Paste this in and commit it:
+
+   ```yaml
+   name: Fuzz
+   on: [push, pull_request]
+   permissions: { contents: read }
+   jobs:
+     fuzz:
+       runs-on: ubuntu-24.04
+       steps:
+         - uses: actions/checkout@v4
+         - uses: NoiZeeToyZ/vcv-fuzz-action@v1
+   ```
+
+3. Open the **Actions** tab of your repo. A **Fuzz** run starts on that commit and then on every push and pull request.
+   A small plugin takes a few minutes; a large one (100+ modules) can take 30–60.
+4. When it finishes, open the run: the **summary** at the top shows one row per module (✅ / ❌), the reason for each
+   failure, the crash details (file and line), and the **seed**.
+5. Fix what it found, push, and the next run checks it again. Add the badge below to your README if you like.
+
+That works for a plugin whose `Makefile` + `plugin.json` sit at the repo root and build with the Rack SDK's `plugin.mk`.
+Using git submodules? Add `with: { submodules: recursive }` to the checkout step.
+Plugin in a subfolder? Add `with: { plugin-path: path/to/plugin }` to the fuzzer step.
+
+## Reading the results
+
+| You see | It means | What to do |
+|---|---|---|
+| ✅ | The module survived every action | Nothing |
+| ❌ sanitizer report / crash | A memory error or undefined behaviour (file + line in the details) | Fix that line; the details show the last 40 actions before it |
+| ❌ NaN out with clean inputs | An output became NaN / Inf while every input was a normal voltage | Guard the maths (division by zero, log of 0, ...) |
+| ❌ timeout / no response | The module hung (an endless loop or a deadlock) | Check loops that depend on parameters or sample rate |
+| ❌ C++ exception | An exception escaped `process()`, a menu or the panel | Catch it or avoid it |
+| ⚠️ word-sized races | Only with `threads: true`: the panel and the audio thread share a small value without sync | Usually harmless; make it `std::atomic` if it matters |
+| SKIP | The virtual screen did not start for that module | Re-run the job |
+| "could not run" | The plugin did not build with clang, or an input is wrong | The summary says which; the build log is in the logs artifact |
+
+**Replay a failure:** copy the seed from the summary and add `seed: <that number>` (and the same `samples`, if you set
+it) to the fuzzer step for one run: the same seed gives exactly the same actions.
+Full logs (build, sanitizer output, every pass) are in the **vcv-fuzz-logs** artifact at the bottom of the run page.
+
+## More examples
 
 ```yaml
-# .github/workflows/fuzz.yml
-name: Fuzz
-on: [push, pull_request]
-permissions: { contents: read }
-jobs:
-  fuzz:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
+# deeper weekly run with a new seed, plus the timing-bug check
+on:
+  push:
+  schedule: [{ cron: '23 9 * * 1' }]
+# ...
       - uses: NoiZeeToyZ/vcv-fuzz-action@v1
+        with:
+          samples: 400000
+          threads: true
 ```
 
-That's it for a plugin whose `Makefile` + `plugin.json` sit at the repo root and build with the Rack SDK's `plugin.mk`.
-Using git submodules? Add `with: { submodules: recursive }` to the checkout step.
+```yaml
+# strict: NaN / Inf inputs, every undefined-behaviour check, every race fails
+      - uses: NoiZeeToyZ/vcv-fuzz-action@v1
+        with: { hostile-inputs: true }
+```
+
+**Updates:** `@v1` always gets the newest 1.x release automatically. Pin an exact version (`@v1.1.0`) or a commit SHA
+if you want to choose when to update.
 
 ### Badge
 
@@ -50,16 +100,6 @@ Using git submodules? Add `with: { submodules: recursive }` to the checkout step
 | `artifact-name` | `vcv-fuzz-logs` | Artifact name (make it unique per matrix job) |
 
 Outputs: `result` (`pass` / `fail` / `error`), `passed`, `failed`, `seed`.
-
-A weekly deeper run with a new seed:
-
-```yaml
-on:
-  schedule: [{ cron: '23 9 * * 1' }]
-# ...
-      - uses: NoiZeeToyZ/vcv-fuzz-action@v1
-        with: { samples: 400000 }
-```
 
 ### Replaying a failure locally (Linux)
 
