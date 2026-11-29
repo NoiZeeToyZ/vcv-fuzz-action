@@ -55,6 +55,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <pthread.h>
 #if defined(__has_include)
 #if __has_include(<sanitizer/common_interface_defs.h>)
 #include <sanitizer/common_interface_defs.h>
@@ -142,6 +143,7 @@ struct UiFuzz {
 	int64_t id = -1;
 	math::Vec mouse;
 	int dragLeft = 0, menuClicks = 0;
+	bool noMenus = false;   // threads mode: no right-click menus
 	math::Vec point(Fuzz& f) {   // a random point on the panel, in scene (root) coordinates
 		math::Vec local(f.uni() * mw->box.size.x, f.uni() * mw->box.size.y);
 		return mw->getRelativeOffset(local, APP->scene);
@@ -200,6 +202,7 @@ struct UiFuzz {
 			APP->event->handleButton(p, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
 			dragLeft = 1 + f.pick(8);
 		}
+		else if (r < 60 && noMenus) { APP->event->handleHover(p, p.minus(mouse)); mouse = p; }
 		else if (r < 60) {
 			note("frame %lld UI right-click at %.0f,%.0f", (long long) frame, p.x, p.y);
 			click(p, GLFW_MOUSE_BUTTON_RIGHT);
@@ -401,45 +404,62 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 	return 0;
 }
 
-// Threads mode (FUZZ_THREADS=1, harness + plugin built with -fsanitize=thread): like Rack, the engine runs the module on
-// an audio thread (Engine::stepBlock, with Rack's own engine locking) while this thread does what the UI thread does:
-// knob changes, sample-rate changes, reset / randomize / bypass, save + load through the engine, and with FUZZ_UI the
-// real panel (drawing, mouse, menus). ThreadSanitizer reports memory both threads touch without synchronisation.
-// Inputs stay unpatched here (the ASan passes fuzz them); Rack's by-design races on Param / Light / Port values are
-// suppressed in tsan.supp.
+// Threads mode (FUZZ_THREADS=1, harness + plugin built with -fsanitize=thread): an audio thread runs the module's
+// process() while this thread does what Rack's UI thread does. The two are synchronised the way Rack's engine does it,
+// with a read/write lock of our own (Rack's engine lock lives in libRack.so, which ThreadSanitizer can't see into):
+//   audio thread: process() under the shared lock          UI thread, no lock: knob changes, drawing, mouse / keys
+//   UI thread, shared lock: save (toJson), as Rack's autosave   UI thread, exclusive lock: sample rate, reset,
+//   randomize, bypass, load (fromJson), as Rack's Engine does
+// ThreadSanitizer then reports memory both threads touch without that synchronisation. Inputs stay unpatched and the
+// panel gets no right-click menus here (the ASan passes cover both; a menu "Delete" would pull the module away from the
+// audio thread). Rack's by-design races on Param / Light / Port values are suppressed in tsan.supp.
+static pthread_rwlock_t gEngineLock = PTHREAD_RWLOCK_INITIALIZER;
 static int fuzzThreads(plugin::Model* model, int64_t samples, uint64_t seed) {
 	gSlug = model->slug.c_str();
 	Fuzz f(seed);
-	APP->engine->setSampleRate(48000.f);
 	engine::Module* m = model->createModule();
-	APP->engine->addModule(m);
-	int64_t id = m->id;
-	note("threads: create, engine at 48000 Hz");
+	APP->engine->addModule(m);   // so widgets find it; nobody steps the engine itself
+	std::atomic<float> sr(48000.f);
+	{
+		engine::Module::SampleRateChangeEvent e;
+		e.sampleRate = sr;
+		e.sampleTime = 1.f / sr;
+		m->onSampleRateChange(e);
+	}
+	note("threads: create at 48000 Hz");
 	UiFuzz ui;
+	ui.noMenus = true;
 	if (gUi) {
 		ui.mw = model->createModuleWidget(m);
 		APP->scene->rack->addModule(ui.mw);
-		ui.id = id;
+		ui.id = m->id;
 		APP->window->step();
 		APP->scene->rackScroll->zoomToModules();
 		APP->window->step();
 	}
-	// the audio thread steps the engine until this thread has done its share of UI-thread actions (samples / 256, like
-	// the UI pass); the real overlap of the two threads is what matters here, not the sample count
 	std::atomic<bool> stop(false);
-	Context* ctx = contextGet();   // APP is per thread (thread_local): give the audio thread the same context, as Rack does
-	// pace it like an audio callback (a real driver waits between blocks): a tight loop would hold the engine's shared
-	// lock almost all the time and starve the UI thread's exclusive engine calls (reset, sample rate, ...)
+	Context* ctx = contextGet();   // APP is per thread (thread_local): the audio thread gets the same context, as in Rack
 	std::thread audio([&]() {
 		contextSet(ctx);
-		while (!stop) { APP->engine->stepBlock(64); std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+		int64_t frame = 0;
+		while (!stop) {
+			pthread_rwlock_rdlock(&gEngineLock);
+			for (int k = 0; k < 64; k++, frame++) {
+				engine::Module::ProcessArgs a;
+				a.sampleRate = sr;
+				a.sampleTime = 1.f / a.sampleRate;
+				a.frame = frame;
+				if (m->isBypassed()) m->processBypass(a);
+				else m->process(a);
+			}
+			pthread_rwlock_unlock(&gEngineLock);
+			std::this_thread::sleep_for(std::chrono::microseconds(200));   // paced like an audio callback
+		}
 	});
-	bool gone = false;
 	int64_t actions = samples / 256 < 20 ? 20 : samples / 256;
 	for (int64_t k = 0; k < actions; k++) {
-		if (!APP->engine->getModule(id)) { gone = true; break; }
 		int what = f.pick(100);
-		if (what < 45 && !m->params.empty()) {   // the UI thread sets params while the engine runs (Rack does exactly this)
+		if (what < 45 && !m->params.empty()) {   // Rack's UI thread sets params with no lock
 			int i = f.pick((int) m->params.size());
 			engine::ParamQuantity* pq = m->getParamQuantity(i);
 			float lo = pq ? pq->minValue : 0.f, hi = pq ? pq->maxValue : 1.f;
@@ -448,27 +468,45 @@ static int fuzzThreads(plugin::Model* model, int64_t samples, uint64_t seed) {
 			if (pq) pq->setValue(v); else m->params[i].setValue(v);
 			note("threads %lld: param %d = %g", (long long) k, i, v);
 		}
-		else if (what < 52) { float sr = RATES[f.pick(NRATES)]; note("threads %lld: sample rate %.0f", (long long) k, sr); APP->engine->setSampleRate(sr); }
-		else if (what < 56) { note("threads %lld: reset", (long long) k); APP->engine->resetModule(m); }
-		else if (what < 60) { note("threads %lld: randomize", (long long) k); APP->engine->randomizeModule(m); }
-		else if (what < 63) { bool b = !m->isBypassed(); note("threads %lld: bypass %d", (long long) k, (int) b); APP->engine->bypassModule(m, b); }
-		else if (what < 72) {   // autosave / save / undo: Rack serialises on the UI thread while the engine keeps running
-			note("threads %lld: save + load", (long long) k);
-			APP->engine->prepareSaveModule(m);
-			json_t* j = APP->engine->moduleToJson(m);
-			if (f.pick(3) == 0) APP->engine->moduleFromJson(m, j);
+		else if (what < 52) {
+			float r = RATES[f.pick(NRATES)];
+			note("threads %lld: sample rate %.0f", (long long) k, r);
+			pthread_rwlock_wrlock(&gEngineLock);
+			engine::Module::SampleRateChangeEvent e;
+			e.sampleRate = r;
+			e.sampleTime = 1.f / r;
+			m->onSampleRateChange(e);
+			sr = r;
+			pthread_rwlock_unlock(&gEngineLock);
+		}
+		else if (what < 63) {
+			pthread_rwlock_wrlock(&gEngineLock);
+			// module events directly (what Engine::resetModule / randomizeModule dispatch): the engine's own lock inside
+			// libRack.so confuses ThreadSanitizer (it sees the unlock, not the lock)
+			if (what < 56) { note("threads %lld: reset", (long long) k); engine::Module::ResetEvent e; m->onReset(e); }
+			else if (what < 60) { note("threads %lld: randomize", (long long) k); engine::Module::RandomizeEvent e; m->onRandomize(e); }
+			else { bool b = !m->isBypassed(); note("threads %lld: bypass %d", (long long) k, (int) b); APP->engine->bypassModule(m, b); }
+			pthread_rwlock_unlock(&gEngineLock);
+		}
+		else if (what < 72) {   // autosave / save: serialised while the audio thread keeps running (shared lock, as in Rack)
+			note("threads %lld: save", (long long) k);
+			pthread_rwlock_rdlock(&gEngineLock);
+			{ engine::Module::SaveEvent e; m->onSave(e); }
+			json_t* j = m->toJson();
+			pthread_rwlock_unlock(&gEngineLock);
+			if (f.pick(3) == 0) {   // load / undo: exclusive
+				note("threads %lld: load", (long long) k);
+				pthread_rwlock_wrlock(&gEngineLock);
+				m->fromJson(j);
+				pthread_rwlock_unlock(&gEngineLock);
+			}
 			json_decref(j);
 		}
-		if (gUi) {
-			if (!ui.act(f, k)) { gone = true; break; }
-			APP->window->step();
-			if (!APP->scene->rack->getModule(ui.id)) { gone = true; break; }
-		}
+		if (gUi) { ui.act(f, k); APP->window->step(); }
 		else std::this_thread::sleep_for(std::chrono::microseconds(100 + f.pick(400)));
 	}
 	stop = true;
 	audio.join();
-	if (gone) { note("threads: the module was deleted by a menu item"); return 0; }
 	if (gUi) {
 		ui.closeMenus();
 		APP->window->step();
