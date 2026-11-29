@@ -32,7 +32,7 @@ inputs:
     required: false
     default: 'false'
   threads:
-    description: 'Also run a ThreadSanitizer pass: the audio thread and the UI thread at once (knobs, save, menus, drawing): true or false.'
+    description: 'Also run a ThreadSanitizer pass (audio thread + UI thread at once); memory-corrupting races fail, word-sized ones warn: true or false.'
     required: false
     default: 'false'
   timeout:

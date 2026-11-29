@@ -43,7 +43,7 @@ Using git submodules? Add `with: { submodules: recursive }` to the checkout step
 | `seed` | random | Fixed seed; use the one from a failed run to replay it |
 | `ui` | `true` | Also fuzz each module's panel, menus and browser preview |
 | `hostile-inputs` | `false` | Strict mode: NaN / Inf / ±1e9 V into inputs after the first 40 % of each run, and integer wrap-around, negative shifts and NaN/Inf-to-int casts count as failures (most plugins, VCV's own included, do these somewhere, so expect findings) |
-| `threads` | `false` | Also run a ThreadSanitizer pass: Rack's audio thread and UI thread at once (knob changes, save, menus, drawing) to find timing bugs (data races) |
+| `threads` | `false` | Also run a ThreadSanitizer pass: Rack's audio thread and UI thread at once (knob changes, save, load, reset, drawing, mouse) to find timing bugs. A race that can corrupt memory (std:: containers / strings, frees, accesses wider than 8 bytes) fails; word-sized races (a panel reading a float process() writes) show as ⚠️ warnings; strict mode fails on every race |
 | `timeout` | `600` | Seconds per module per pass before it counts as a hang |
 | `ubsan-suppressions` | – | Your own UBSan suppressions file (added to the action's, which already skips the Rack SDK's `dsp/approx.hpp`) |
 | `upload-logs` | `true` | Upload full logs as the `vcv-fuzz-logs` artifact |

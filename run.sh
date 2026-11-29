@@ -45,7 +45,7 @@ write_summary() {
 	fi
 	if [ "$THREADS" = true ]; then echo "| Module | Headless | UI | Threads |"; echo "|---|---|---|---|"; else echo "| Module | Headless | UI |"; echo "|---|---|---|"; fi
 	# slug <tab> PASS|FAIL <tab> reason, from the same line, then filtered to safe characters
-	tsv() { awk '/^(PASS|FAIL) /{ w=""; if (match($0, /\([^)]*\)/)) w=substr($0, RSTART+1, RLENGTH-2); print $2 "\t" $1 "\t" w }' "$1" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9_ /+\t\n-'; }
+	tsv() { awk '/^(PASS|FAIL|WARN) /{ w=""; if (match($0, /\([^)]*\)/)) w=substr($0, RSTART+1, RLENGTH-2); print $2 "\t" $1 "\t" w }' "$1" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9_ /+\t\n-'; }
 	tsv "$L/headless.out" > "$L/h.tsv"; tsv "$L/ui.out" > "$L/u.tsv"; tsv "$L/threads.out" > "$L/t.tsv"
 	while IFS=$'\t' read -r m h why; do
 		u=$(awk -F'\t' -v m="$m" '$1==m{print $2; exit}' "$L/u.tsv")
@@ -54,7 +54,7 @@ write_summary() {
 		if [ "$UI" != true ]; then uc="–"; elif [ -z "$u" ]; then uc="(not run)"; elif [ "$u" = PASS ]; then uc="✅"; else uc="❌ $uwhy"; fi
 		if [ "$THREADS" = true ]; then
 			t=$(awk -F'\t' -v m="$m" '$1==m{print $2; exit}' "$L/t.tsv"); twhy=$(awk -F'\t' -v m="$m" '$1==m{print $3; exit}' "$L/t.tsv")
-			if [ -z "$t" ]; then tc="(not run)"; elif [ "$t" = PASS ]; then tc="✅"; else tc="❌ $twhy"; fi
+			if [ -z "$t" ]; then tc="(not run)"; elif [ "$t" = PASS ]; then tc="✅"; elif [ "$t" = WARN ]; then tc="⚠️ word-sized races"; else tc="❌ $twhy"; fi
 			echo "| \`$m\` | $hc | $uc | $tc |"
 		else echo "| \`$m\` | $hc | $uc |"; fi
 	done < "$L/h.tsv"
@@ -207,13 +207,29 @@ if [ "$THREADS" = true ]; then
 	make -C "$P" -j"$(nproc)" RACK_DIR="$SDK" CC=clang CXX=clang++ EXTRA_FLAGS="$TSAN" EXTRA_LDFLAGS="$TSAN" > "$L/build_tsan.log" 2>&1; trc=$?
 	tail -5 "$L/build_tsan.log"; echo "::endgroup::"
 	if [ -x "$L/fuzz_tsan" ] && [ $trc -eq 0 ] && [ -f "$P/plugin.so" ]; then
-		export TSAN_OPTIONS="halt_on_error=1:report_signal_unsafe=0:detect_deadlocks=0:exitcode=66:suppressions=$A/tsan.supp"
+		export TSAN_OPTIONS="halt_on_error=0:report_signal_unsafe=0:detect_deadlocks=0:exitcode=66:suppressions=$A/tsan.supp"
 		echo "::group::fuzz $SLUG (threads)"
 		if [ "$UI" = true ] && [ -n "${RS:-}" ] && [ -d "$RS/res" ] && command -v xvfb-run > /dev/null; then
 			PATH="$W/shim:$PATH" FUZZ_RACK_SYSTEM="$RS" FUZZ_UI=1 FUZZ_THREADS=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe FZ_TERR="$L/threads.err" \
 				xvfb-run -a -s "-screen 0 1600x1200x24 +extension GLX" bash -c 'exec "$@" 2> "$FZ_TERR"' _ "$L/fuzz_tsan" "$P" "$SAMPLES" "$SEED" > "$L/threads.out"
 		else
 			FUZZ_THREADS=1 "$L/fuzz_tsan" "$P" "$SAMPLES" "$SEED" > "$L/threads.out" 2> "$L/threads.err"
+		fi
+		# Word-sized races (a panel reading a module's int / float / bool while process() writes it, a button setting a
+		# flag process() reads) are everywhere in Rack plugins and harmless on x86 / ARM: they become WARN. A module FAILs
+		# on a race that can corrupt memory: an access wider than 8 bytes, or std:: containers / strings / free involved,
+		# or any other ThreadSanitizer error. Strict mode (hostile-inputs: true) fails on every race.
+		awk '/^==== module /{m=$3}
+			/WARNING: ThreadSanitizer: data race/{inrep=1; sev=0; next}
+			/WARNING: ThreadSanitizer|ERROR: ThreadSanitizer/{bad[m]=1}
+			inrep && /^  (Read|Write|Previous|Atomic)[^:]* of size [0-9]+/{match($0,/of size [0-9]+/); if (substr($0,RSTART+8,RLENGTH-8)+0 > 8) sev=1}
+			inrep && /std::(vector|__cxx11::basic_string|basic_string|map|unordered_map|list|deque|shared_ptr|unique_ptr)|operator delete|[^a-z_]free[^a-z_]|realloc/{sev=1}
+			inrep && /^SUMMARY: ThreadSanitizer/{if (sev) bad[m]=1; inrep=0}
+			END{for (k in bad) print k}' "$L/threads.err" | LC_ALL=C tr -cd 'A-Za-z0-9_\n-' > "$L/threads_severe.txt"
+		if [ "$HOSTILE" != true ]; then
+			awk -v sevlist="$(tr '\n' ' ' < "$L/threads_severe.txt")" 'BEGIN{n=split(sevlist,a," "); for (i=1;i<=n;i++) sev[a[i]]=1}
+				/^FAIL [^ ]+ \(sanitizer report\)/ && !($2 in sev){print "WARN " $2 " (word-sized races only, see log)"; next} {print}' \
+				"$L/threads.out" > "$L/threads.tmp" && mv "$L/threads.tmp" "$L/threads.out"
 		fi
 		cat "$L/threads.out"; echo "::endgroup::"
 	else
@@ -223,7 +239,7 @@ fi
 
 # one universe of modules (any valid slug seen in either pass); a module passes only if it passed every pass that ran
 slugs() { cat "$L/headless.out" "$L/ui.out" "$L/threads.out" 2>/dev/null | awk -v want="$1" '$1 ~ want && $2 ~ /^[A-Za-z0-9_-]+$/ { print $2 }' | sort -u; }
-mods=$(slugs '^(PASS|FAIL)$'); bad=$(slugs '^FAIL$')
+mods=$(slugs '^(PASS|FAIL|WARN)$'); bad=$(slugs '^FAIL$')
 FAILED=$(comm -12 <(printf '%s\n' "$mods") <(printf '%s\n' "$bad") | grep -c .)
 PASSED=$(comm -23 <(printf '%s\n' "$mods") <(printf '%s\n' "$bad") | grep -c .)
 [ "$FAILED" -eq 0 ] && finish pass || finish fail

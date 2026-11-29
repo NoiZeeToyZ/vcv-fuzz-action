@@ -416,6 +416,7 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 static pthread_rwlock_t gEngineLock = PTHREAD_RWLOCK_INITIALIZER;
 static int fuzzThreads(plugin::Model* model, int64_t samples, uint64_t seed) {
 	gSlug = model->slug.c_str();
+	fprintf(stderr, "==== module %s\n", gSlug);   // run.sh sorts the ThreadSanitizer reports by module with this
 	Fuzz f(seed);
 	engine::Module* m = model->createModule();
 	APP->engine->addModule(m);   // so widgets find it; nobody steps the engine itself
