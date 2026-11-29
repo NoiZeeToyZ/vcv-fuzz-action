@@ -42,7 +42,7 @@ Using git submodules? Add `with: { submodules: recursive }` to the checkout step
 | `samples` | `100000` | Audio samples per module per pass (more = deeper and slower) |
 | `seed` | random | Fixed seed; use the one from a failed run to replay it |
 | `ui` | `true` | Also fuzz each module's panel, menus and browser preview |
-| `hostile-inputs` | `false` | Strict mode: after the first 40 % of each run, also send NaN / Inf / ±1e9 V into inputs (most plugins, VCV's own included, cast such values to int somewhere: undefined behaviour, so expect findings) |
+| `hostile-inputs` | `false` | Strict mode: NaN / Inf / ±1e9 V into inputs after the first 40 % of each run, and NaN/Inf-to-int casts count as failures (most plugins, VCV's own included, do such casts somewhere, so expect findings) |
 | `timeout` | `600` | Seconds per module per pass before it counts as a hang |
 | `ubsan-suppressions` | – | Your own UBSan suppressions file (added to the action's, which already skips the Rack SDK's `dsp/approx.hpp`) |
 | `upload-logs` | `true` | Upload full logs as the `vcv-fuzz-logs` artifact |
@@ -73,7 +73,7 @@ UI pass). The last 40 actions before a crash are in the log.
 - The plugin must build with clang on Linux using the Rack SDK's `plugin.mk` (most do). The action passes the sanitizer
   flags through Rack's `EXTRA_FLAGS` / `EXTRA_LDFLAGS` and drops `-static-libstdc++` / `-static-libgcc` from its own SDK
   copy (one shared sanitizer runtime).
-- Rack's audio / MIDI drivers are not exercised, and the audio thread and UI run on one thread, so true data races
+- Not checked by default: left shifts of negative values (DSP code does this on purpose; defined since C++20). Rack's audio drivers and real MIDI devices are not exercised (the computer-keyboard and gamepad MIDI drivers are registered, as in Rack), and the audio thread and UI run on one thread, so true data races
   between them are not found.
 
 ## Security

@@ -18,6 +18,9 @@ PASSED=0; FAILED=0; SEED="${FZ_SEED:-}"; SLUG="?"
 out() { printf '%s=%s\n' "$1" "$2" >> "$OUT"; }
 # the end of every run: outputs + summary, exit 0
 finish() {   # $1 = pass | fail | error, $2 = one-line reason (error only)
+	[[ "$SEED" =~ ^[0-9]{1,19}$ ]] || SEED=""   # never echo an unvalidated input into outputs / the summary
+	SDKV=$(printf %s "${SDKV:-}" | tr -cd '0-9.' | cut -c1-12); SAMPLES=$(printf %s "${SAMPLES:-}" | tr -cd '0-9' | cut -c1-9)
+	UI=$(printf %s "${UI:-}" | tr -cd 'a-z' | cut -c1-8); HOSTILE=$(printf %s "${HOSTILE:-}" | tr -cd 'a-z' | cut -c1-8)
 	out result "$1"; out passed "$PASSED"; out failed "$FAILED"; out seed "$SEED"; out logs "$L"
 	write_summary "$1" "${2:-}" > "$L/summary.md"
 	rm -f "$L/h.tsv" "$L/u.tsv"
@@ -26,32 +29,6 @@ finish() {   # $1 = pass | fail | error, $2 = one-line reason (error only)
 	exit 0
 }
 die() { echo "::error title=vcv-fuzz::$1"; finish error "$1"; }
-
-# ---- inputs: validate everything before use ----
-[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || die "needs a Linux x64 runner (runs-on: ubuntu-24.04 or ubuntu-22.04); this is $(uname -s) $(uname -m)"
-SDKV="${FZ_SDK_VERSION:-2.6.4}"
-[[ "$SDKV" =~ ^2\.[0-9]{1,2}\.[0-9]{1,2}$ ]] || die "rack-sdk-version must look like 2.6.4"
-SAMPLES="${FZ_SAMPLES:-100000}"
-[[ "$SAMPLES" =~ ^[0-9]{4,9}$ ]] || die "samples must be a whole number from 1000 to 999999999"
-if [ -z "$SEED" ]; then SEED=$(( $(od -An -N4 -tu4 /dev/urandom) + 1 )); fi
-[[ "$SEED" =~ ^[1-9][0-9]{0,18}$ ]] || die "seed must be empty (random) or a whole number from 1 (up to 19 digits)"
-UI="${FZ_UI:-true}"
-[[ "$UI" =~ ^(true|false)$ ]] || die "ui must be true or false"
-HOSTILE="${FZ_HOSTILE:-false}"
-[[ "$HOSTILE" =~ ^(true|false)$ ]] || die "hostile-inputs must be true or false"
-TIMEOUT="${FZ_TIMEOUT:-600}"
-[[ "$TIMEOUT" =~ ^[0-9]{1,5}$ ]] && [ "$TIMEOUT" -ge 10 ] || die "timeout must be 10..99999 seconds per module"
-P=$(realpath -m "$WS/${FZ_PLUGIN_PATH:-.}")
-case "$P/" in "$(realpath -m "$WS")/"*) ;; *) die "plugin-path must stay inside the workspace" ;; esac
-[ -f "$P/Makefile" ] && [ -f "$P/plugin.json" ] || die "no Makefile + plugin.json in plugin-path '${FZ_PLUGIN_PATH:-.}' (check out the plugin repo first; submodules: actions/checkout with submodules: recursive)"
-SUPP="$W/ubsan.supp"; cp "$A/ubsan.supp" "$SUPP"   # the action's defaults + the caller's own file, if any
-if [ -n "${FZ_UBSAN_SUPP:-}" ]; then
-	US=$(realpath -m "$WS/$FZ_UBSAN_SUPP")
-	case "$US" in "$(realpath -m "$WS")/"*) ;; *) die "ubsan-suppressions must stay inside the workspace" ;; esac
-	[ -f "$US" ] || die "ubsan-suppressions file not found: $FZ_UBSAN_SUPP"
-	{ echo; cat "$US"; } >> "$SUPP"
-fi
-SLUG=$(python3 -c 'import json,re,sys; s=json.load(open(sys.argv[1])).get("slug",""); print(re.sub(r"[^A-Za-z0-9_-]","",str(s))[:64] or "?")' "$P/plugin.json" 2>/dev/null || echo "?")
 
 # ---- the summary (markdown); everything from the plugin is untrusted: slugs filtered, logs in fenced blocks ----
 clean() { LC_ALL=C tr -cd '\11\12\40-\176' | sed 's/\t/    /g' | cut -c1-300 | sed 's/^\( *\)~~~/\1~ ~~/'; }   # printable ASCII, short lines, no fence breaks
@@ -89,6 +66,32 @@ write_summary() {
 	fi
 }
 
+# ---- inputs: validate everything before use ----
+[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || die "needs a Linux x64 runner (runs-on: ubuntu-24.04 or ubuntu-22.04); this is $(uname -s) $(uname -m)"
+if [ -z "$SEED" ]; then SEED=$(( $(od -An -N4 -tu4 /dev/urandom) + 1 )); fi
+[[ "$SEED" =~ ^[1-9][0-9]{0,18}$ ]] || die "seed must be empty (random) or a whole number from 1 (up to 19 digits)"
+SDKV="${FZ_SDK_VERSION:-2.6.4}"
+[[ "$SDKV" =~ ^2\.[0-9]{1,2}\.[0-9]{1,2}$ ]] || die "rack-sdk-version must look like 2.6.4"
+SAMPLES="${FZ_SAMPLES:-100000}"
+[[ "$SAMPLES" =~ ^[0-9]{4,9}$ ]] || die "samples must be a whole number from 1000 to 999999999"
+UI="${FZ_UI:-true}"
+[[ "$UI" =~ ^(true|false)$ ]] || die "ui must be true or false"
+HOSTILE="${FZ_HOSTILE:-false}"
+[[ "$HOSTILE" =~ ^(true|false)$ ]] || die "hostile-inputs must be true or false"
+TIMEOUT="${FZ_TIMEOUT:-600}"
+[[ "$TIMEOUT" =~ ^[0-9]{1,5}$ ]] && [ "$TIMEOUT" -ge 10 ] || die "timeout must be 10..99999 seconds per module"
+P=$(realpath -m "$WS/${FZ_PLUGIN_PATH:-.}")
+case "$P/" in "$(realpath -m "$WS")/"*) ;; *) die "plugin-path must stay inside the workspace" ;; esac
+[ -f "$P/Makefile" ] && [ -f "$P/plugin.json" ] || die "no Makefile + plugin.json in plugin-path '${FZ_PLUGIN_PATH:-.}' (check out the plugin repo first; submodules: actions/checkout with submodules: recursive)"
+SUPP="$W/ubsan.supp"; cp "$A/ubsan.supp" "$SUPP"   # the action's defaults + the caller's own file, if any
+if [ -n "${FZ_UBSAN_SUPP:-}" ]; then
+	US=$(realpath -m "$WS/$FZ_UBSAN_SUPP")
+	case "$US" in "$(realpath -m "$WS")/"*) ;; *) die "ubsan-suppressions must stay inside the workspace" ;; esac
+	[ -f "$US" ] || die "ubsan-suppressions file not found: $FZ_UBSAN_SUPP"
+	{ echo; cat "$US"; } >> "$SUPP"
+fi
+SLUG=$(python3 -c 'import json,re,sys; s=json.load(open(sys.argv[1])).get("slug",""); print(re.sub(r"[^A-Za-z0-9_-]","",str(s))[:64] or "?")' "$P/plugin.json" 2>/dev/null || echo "?")
+
 # ---- tools: clang + the libraries libRack.so expects; Xvfb + GL for the UI pass ----
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
 if command -v apt-get > /dev/null; then
@@ -122,7 +125,13 @@ SDK="$W/Rack-SDK"
 [ -f "$SDK/plugin.mk" ] && [ -f "$SDK/libRack.so" ] || die "Rack SDK $SDKV has no plugin.mk / libRack.so"
 # one shared sanitizer runtime: drop Rack's static libstdc++ / libgcc and GCC-only -fno-gnu-unique (our SDK copy only)
 sed -i 's/[[:space:]]*-static-libstdc++//g; s/[[:space:]]*-static-libgcc//g; s/[[:space:]]*-fno-gnu-unique//g' "$SDK/plugin.mk" "$SDK/compile.mk" "$SDK/arch.mk" 2>/dev/null
-SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
+# shift-base (left shift of a negative / overflowing value) is left out: DSP code does it on purpose everywhere (Mutable
+# Instruments' eurorack code, Rack's approx.hpp), every compiler does the obvious thing, and C++20 defines it (wide test,
+# Nov 29 2026: it was most of AudibleInstruments' noise). Memory errors, other UB, NaN outputs: all still checked.
+SAN="-fsanitize=address,undefined -fno-sanitize=shift-base -fno-omit-frame-pointer -g -O1"
+# float -> int casts of NaN / Inf (fast pow / lookup approximations everywhere: Befaco's OWL lib, VCV's own VCO2) only in
+# strict mode; an index that then really reads out of range is still caught by ASan in the normal mode.
+[ "$HOSTILE" = true ] || SAN="$SAN -fno-sanitize=float-cast-overflow"
 
 # ---- harness ----
 echo "::group::build fuzz harness ($(clang++ --version | head -1))"
@@ -159,7 +168,8 @@ if [ "$UI" = true ]; then
 		mkdir -p "$W/shim"; printf '#!/bin/sh\nexit 0\n' > "$W/shim/xdg-open"; chmod +x "$W/shim/xdg-open"   # menu links open nothing
 		echo "::group::fuzz $SLUG (UI)"
 		PATH="$W/shim:$PATH" FUZZ_RACK_SYSTEM="$RS" FUZZ_UI=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
-			xvfb-run -a -s "-screen 0 1600x1200x24 +extension GLX" "$L/fuzz" "$P" "$SAMPLES" "$SEED" > "$L/ui.out" 2> "$L/ui.err"
+			FZ_UIERR="$L/ui.err" xvfb-run -a -s "-screen 0 1600x1200x24 +extension GLX" \
+			bash -c 'exec "$@" 2> "$FZ_UIERR"' _ "$L/fuzz" "$P" "$SAMPLES" "$SEED" > "$L/ui.out"   # xvfb-run merges stderr into stdout otherwise
 		cat "$L/ui.out"; echo "::endgroup::"
 	else
 		echo "::warning::UI pass skipped (Rack Free $SDKV res/ or xvfb-run not available)"; UI="skipped"

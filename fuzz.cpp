@@ -29,6 +29,17 @@
 #include <patch.hpp>   // patch::Manager (rack.hpp only declares it)
 #include <history.hpp>
 #include <osdialog.h>
+#if defined(__has_include)
+#if __has_include(<keyboard.hpp>)
+#include <keyboard.hpp>   // Rack's computer-keyboard MIDI driver: the app always has it, modules expect a non-null driver
+#define NZ_HAVE_KEYBOARD 1
+#endif
+#if __has_include(<gamepad.hpp>)
+#include <gamepad.hpp>
+#define NZ_HAVE_GAMEPAD 1
+#endif
+#endif
+#include <exception>
 #include <dlfcn.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -79,6 +90,15 @@ static void dumpLast() {
 	int start = gLastN > 40 ? gLastN - 40 : 0;
 	for (int i = start; i < gLastN; i++) fprintf(stderr, "  %s\n", gLast[i % 40]);
 	fflush(stderr);
+}
+static void onTerminate() {   // an exception nobody caught (e.g. thrown in a destructor or a draw callback): say which
+	if (std::exception_ptr e = std::current_exception()) {
+		try { std::rethrow_exception(e); }
+		catch (std::exception& x) { fprintf(stderr, "C++ exception (uncaught): %s\n", x.what()); }
+		catch (...) { fprintf(stderr, "C++ exception (uncaught, not std::exception)\n"); }
+	}
+	dumpLast();
+	abort();
 }
 static void onDeath(int sig) {
 	if (sig == SIGALRM) fprintf(stderr, "TIMEOUT (a hang, e.g. a while loop that never ends)\n");
@@ -333,6 +353,9 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 		if (gUi && (frame & 255) == 255) {
 			if (!ui.act(f, frame)) { note("frame %lld UI: the module was deleted by a menu item", (long long) frame); return 0; }
 			APP->window->step();
+			// Rack deletes some things a frame later (requestDelete): a menu's "Delete" can take the module away inside
+			// step(); stop here instead of touching a freed module (wide test, Bogaudio PEQ6 / Pressor, Nov 29 2026)
+			if (!APP->scene->rack->getModule(ui.id)) { note("frame %lld UI: the module was deleted during the frame", (long long) frame); return 0; }
 		}
 		if (!f.hostile) {
 			for (size_t o = 0; o < m->outputs.size(); o++) {
@@ -382,6 +405,14 @@ int main(int argc, char** argv) {
 	contextSet(new Context);
 	APP->engine = new engine::Engine;   // APP->scene / APP->window stay null, as in `Rack -h`
 	APP->patch = new patch::Manager;    // as in `Rack -h` too: getPatchStorageDirectory() (MTX-FX, LOOP) needs it
+	// MIDI drivers as in the app (main.cpp): without them midi::Port::getDriver() is NULL, which never happens in Rack
+	// (wide test, Befaco MIDI Thing, Nov 29 2026). No real devices: keyboard + gamepad drivers only.
+#ifdef NZ_HAVE_KEYBOARD
+	keyboard::init();
+#endif
+#ifdef NZ_HAVE_GAMEPAD
+	gamepad::init();
+#endif
 
 	plugin::Plugin* p = new plugin::Plugin;
 	p->path = dir;
@@ -426,6 +457,7 @@ int main(int argc, char** argv) {
 		uint64_t s = seed ^ std::hash<std::string>{}(model->slug);
 		pid_t pid = fork();
 		if (pid == 0) {
+			std::set_terminate(onTerminate);
 			signal(SIGALRM, onDeath);   // only the time limit: ASan handles SEGV / BUS / FPE / ABRT itself (and prints where)
 #ifdef NZ_HAVE_SAN
 			__sanitizer_set_death_callback(dumpLast);
