@@ -425,7 +425,8 @@ static int fuzzThreads(plugin::Model* model, int64_t samples, uint64_t seed) {
 	// the audio thread steps the engine until this thread has done its share of UI-thread actions (samples / 256, like
 	// the UI pass); the real overlap of the two threads is what matters here, not the sample count
 	std::atomic<bool> stop(false);
-	std::thread audio([&]() { while (!stop) APP->engine->stepBlock(64); });
+	Context* ctx = contextGet();   // APP is per thread (thread_local): give the audio thread the same context, as Rack does
+	std::thread audio([&]() { contextSet(ctx); while (!stop) APP->engine->stepBlock(64); });
 	bool gone = false;
 	int64_t actions = samples / 256 < 20 ? 20 : samples / 256;
 	for (int64_t k = 0; k < actions; k++) {
