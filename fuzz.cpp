@@ -52,6 +52,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <set>
 #include <atomic>
 #include <chrono>
@@ -141,6 +142,11 @@ struct Fuzz {
 // one input's behaviour until the next action: still, noise, or a gate / clock pulse train
 struct InputPlan { int ch = 0; int mode = 0; float level = 0.f; int period = 1000; };
 
+template <class T> static void collect(widget::Widget* w, std::vector<T*>& out) {   // every T inside w
+	if (T* t = dynamic_cast<T*>(w)) out.push_back(t);
+	for (widget::Widget* c : w->children) collect(c, out);
+}
+
 struct UiFuzz {
 	app::ModuleWidget* mw = NULL;
 	int64_t id = -1;
@@ -191,6 +197,33 @@ struct UiFuzz {
 			menuClicks--;
 			ui::Menu* mn = menu();
 			if (!mn) { menuClicks = 0; return true; }
+			// sliders and text fields inside the menu: drag the slider / type into the field + Enter, like a user
+			std::vector<ui::Slider*> sliders; std::vector<ui::TextField*> fields;
+			collect(mn, sliders); collect(mn, fields);
+			if ((!sliders.empty() || !fields.empty()) && f.pick(100) < 60) {
+				bool useSlider = !sliders.empty() && (fields.empty() || f.pick(2));
+				widget::Widget* w = useSlider ? (widget::Widget*) sliders[f.pick((int) sliders.size())] : (widget::Widget*) fields[f.pick((int) fields.size())];
+				math::Vec c = w->getRelativeOffset(w->box.size.div(2), APP->scene);
+				if (useSlider) {
+					note("frame %lld UI menu slider drag", (long long) frame);
+					APP->event->handleHover(c, c.minus(mouse)); mouse = c;
+					APP->event->handleButton(c, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
+					for (int k = 0; k < 3; k++) { math::Vec d((float) (f.uni() * 400 - 200), 0.f); APP->event->handleHover(mouse.plus(d), d); mouse = mouse.plus(d); }
+					APP->event->handleButton(mouse, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+				}
+				else {
+					static const char* typed[] = {"0", "-1", "1e39", "nan", "inf", "abc", "", "99999999", "-0.0001", "  ", "%s%n", "../../x"};
+					std::string t = f.pick(4) ? typed[f.pick(12)] : std::string();
+					if (t.empty()) for (int k = f.pick(48); k > 0; k--) t += (char) (32 + f.pick(95));
+					note("frame %lld UI menu text field: \"%.40s\"", (long long) frame, t.c_str());
+					click(c, GLFW_MOUSE_BUTTON_LEFT);
+					if (f.pick(2)) APP->event->handleKey(c, GLFW_KEY_A, 0, GLFW_PRESS, RACK_MOD_CTRL);   // select all, then overwrite
+					for (char ch : t) APP->event->handleText(c, (int) (unsigned char) ch);
+					APP->event->handleKey(c, GLFW_KEY_ENTER, 0, GLFW_PRESS, 0);
+					APP->event->handleKey(c, GLFW_KEY_ENTER, 0, GLFW_RELEASE, 0);
+				}
+				return APP->scene->rack->getModule(id) != NULL;
+			}
 			math::Vec p = mn->getRelativeOffset(math::Vec(f.uni() * mn->box.size.x, f.uni() * mn->box.size.y), APP->scene);
 			note("frame %lld UI menu click at %.0f,%.0f", (long long) frame, p.x, p.y);
 			click(p, GLFW_MOUSE_BUTTON_LEFT);
@@ -216,6 +249,11 @@ struct UiFuzz {
 			APP->event->handleScroll(p, math::Vec(0.f, (float) (f.pick(11) - 5)));
 		}
 		else if (r < 78) { note("frame %lld UI double-click at %.0f,%.0f", (long long) frame, p.x, p.y); click(p, GLFW_MOUSE_BUTTON_LEFT); click(p, GLFW_MOUSE_BUTTON_LEFT); }
+		else if (r < 81 && !noMenus) {   // undo / redo through Rack's history (knob moves, menu changes, presets...)
+			bool undo = f.pick(3) != 0;
+			if (undo && APP->history->canUndo()) { note("frame %lld UI undo", (long long) frame); APP->history->undo(); }
+			else if (!undo && APP->history->canRedo()) { note("frame %lld UI redo", (long long) frame); APP->history->redo(); }
+		}
 		else if (r < 88) {   // plain keys only: no Delete / Backspace / Ctrl shortcuts (those are Rack's, not the module's)
 			static const int keys[] = {GLFW_KEY_A, GLFW_KEY_C, GLFW_KEY_E, GLFW_KEY_R, GLFW_KEY_S, GLFW_KEY_1, GLFW_KEY_5, GLFW_KEY_SPACE,
 			                           GLFW_KEY_ENTER, GLFW_KEY_UP, GLFW_KEY_DOWN, GLFW_KEY_LEFT, GLFW_KEY_RIGHT, GLFW_KEY_TAB};
@@ -414,24 +452,22 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 	return 0;
 }
 
-// Patch pass (headless, FUZZ_PATCH=1, default on): the module in a small patch, as in a real rack. Partners from the same
-// plugin (similar slugs first, so expanders find their mates, then random ones and a copy of itself) sit to its left and
-// right with Rack's expander links (pointers + message flips, as the engine does), and cables run between them and back
-// into the module itself. Actions: knobs on any module, cables added / removed (with onPortChange), sides swapped, a
-// partner removed (its links cleared first, as Engine::removeModule does) or replaced, a copy pasted (toJson -> fromJson),
-// reset / randomize / bypass, sample-rate changes for all. Memory errors and UB count; NaN outputs don't (inputs here come
-// from other modules).
-struct PatchCable { engine::Module* om; int o; engine::Module* im; int i; };
-static void linkLR(engine::Module* l, engine::Module* r) {
-	if (l) { l->rightExpander.moduleId = r ? r->id : -1; l->rightExpander.module = r; }
-	if (r) { r->leftExpander.moduleId = l ? l->id : -1; r->leftExpander.module = l; }
-}
-static void flipMessages(engine::Module* m) {   // what the engine does after each frame
-	for (engine::Module::Expander* x : {&m->leftExpander, &m->rightExpander})
-		if (x->messageFlipRequested) { std::swap(x->producerMessage, x->consumerMessage); x->messageFlipRequested = false; }
+// Patch pass (headless, FUZZ_PATCH=1, default on): the module in a small patch run by Rack's real engine, as in a rack.
+// Partners from the same plugin (similar slugs first, so expanders find their mates, then random ones and a copy of
+// itself; only modules that passed alone) sit to its left and right with real expander links (the engine resolves them and
+// flips their messages) and real engine cables between them and back into the module. Actions: knobs, cables added /
+// removed, partner moved / removed / re-added, patch cleared and rebuilt, copy / paste of state, reset / randomize /
+// bypass, sample rate, engine thread count 1-4, and now and then a soak: a few seconds of audio with clocks on the free
+// inputs. Memory errors and UB count; NaN outputs don't (inputs here come from other modules).
+static void linkRow(std::vector<engine::Module*>& row) {   // neighbours in this order, left to right
+	for (size_t k = 0; k < row.size(); k++) {
+		row[k]->leftExpander.moduleId = k > 0 ? row[k - 1]->id : -1;
+		row[k]->rightExpander.moduleId = k + 1 < row.size() ? row[k + 1]->id : -1;
+	}
 }
 static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 	Fuzz f(seed ^ 0x51ed270b2ad3ULL);
+	engine::Engine* eng = APP->engine;
 	plugin::Plugin* pl = model->plugin;
 	std::vector<plugin::Model*> mates, others;
 	std::string a = model->slug;
@@ -440,119 +476,140 @@ static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 		if (gPatchExclude.count(b)) continue;
 		bool similar = x != model && (b.compare(0, a.size(), a) == 0 || a.compare(0, b.size(), b) == 0 ||
 		                              (a.size() >= 4 && b.size() >= 4 && a.compare(0, 4, b, 0, 4) == 0));
-		(similar ? mates : others).push_back(x);
+		if (x != model) (similar ? mates : others).push_back(x);
 	}
 	std::vector<plugin::Model*> partners(mates.begin(), mates.begin() + std::min<size_t>(mates.size(), 4));
 	for (int k = 0; k < 2 && !others.empty(); k++) partners.push_back(others[f.pick((int) others.size())]);
-	partners.push_back(model);   // duplicate (same model side by side)
-	int64_t perPartner = std::max<int64_t>(2000, samples / 4 / (int64_t) partners.size());
-	float sr = 48000.f;
+	partners.push_back(model);   // a copy of itself side by side
+	int64_t perPartner = std::max<int64_t>(4000, samples / 2 / (int64_t) partners.size());
 	for (plugin::Model* pm : partners) {
 		note("patch: %s with %s", model->slug.c_str(), pm->slug.c_str());
+		eng->setSampleRate(48000.f);
+		eng->setThreadCount(1);
+		std::vector<engine::Module*> row;   // left to right; row contains m (the module under test) and its partners
+		std::vector<engine::Cable*> cables;
 		engine::Module* m = model->createModule();
-		engine::Module* q = pm->createModule();
-		APP->engine->addModule(m);
-		APP->engine->addModule(q);
-		std::vector<engine::Module*> mods = {m, q};
-		bool qRight = f.pick(2);
-		if (qRight) linkLR(m, q); else linkLR(q, m);
-		std::vector<PatchCable> cables;
-		auto portEvent = [](engine::Module* mod, int i, bool on) {
-			engine::Module::PortChangeEvent e; e.connecting = on; e.type = engine::Port::INPUT; e.portId = i; mod->onPortChange(e);
+		eng->addModule(m);
+		row.push_back(m);
+		auto addPartner = [&]() {
+			engine::Module* q = pm->createModule();
+			eng->addModule(q);
+			if (f.pick(2)) row.push_back(q); else row.insert(row.begin(), q);
+			linkRow(row);
+			note("patch: partner added, %d modules", (int) row.size());
+		};
+		auto removeCablesOf = [&](engine::Module* x) {
+			for (size_t c = 0; c < cables.size();) {
+				if (cables[c]->inputModule == x || cables[c]->outputModule == x) { eng->removeCable(cables[c]); delete cables[c]; cables.erase(cables.begin() + c); }
+				else c++;
+			}
 		};
 		auto addCable = [&]() {
-			if (mods.size() < 2) return;
-			engine::Module* om = mods[f.pick((int) mods.size())]; engine::Module* im = mods[f.pick((int) mods.size())];
+			engine::Module* om = row[f.pick((int) row.size())];
+			engine::Module* im = row[f.pick((int) row.size())];
 			if (om->outputs.empty() || im->inputs.empty()) return;
 			int o = f.pick((int) om->outputs.size()), i = f.pick((int) im->inputs.size());
-			for (PatchCable& c : cables) if (c.im == im && c.i == i) return;   // one cable per input, as in Rack
-			cables.push_back({om, o, im, i});
-			portEvent(im, i, true);
+			for (engine::Cable* c : cables) if (c->inputModule == im && c->inputId == i) return;   // one cable per input
+			engine::Cable* c = new engine::Cable;
+			c->outputModule = om; c->outputId = o; c->inputModule = im; c->inputId = i;
+			eng->addCable(c);
+			cables.push_back(c);
 			note("patch: cable %s out %d -> %s in %d", om == m ? "A" : "B", o, im == m ? "A" : "B", i);
 		};
+		addPartner();
 		for (int k = 0; k < 4; k++) addCable();
-		for (int64_t frame = 0, next = 0; frame < perPartner; frame++) {
-			if (frame >= next) {
-				next = frame + 32 + f.pick(512);
-				int what = f.pick(100);
-				engine::Module* t = mods[f.pick((int) mods.size())];
-				if (what < 35 && !t->params.empty()) {
-					int i = f.pick((int) t->params.size());
-					engine::ParamQuantity* pq = t->getParamQuantity(i);
-					float lo = pq ? pq->minValue : 0.f, hi = pq ? pq->maxValue : 1.f;
-					float v = (float) (lo + (hi - lo) * f.uni());
-					if (f.pick(8) == 0) v = f.pick(2) ? lo : hi;
-					t->params[i].setValue(v);
-				}
-				else if (what < 50) addCable();
-				else if (what < 60 && !cables.empty()) {
-					int c = f.pick((int) cables.size());
-					PatchCable pc = cables[c];
-					cables.erase(cables.begin() + c);
-					pc.im->inputs[pc.i].setChannels(0);
-					portEvent(pc.im, pc.i, false);
-					note("patch: cable removed");
-				}
-				else if (what < 66 && mods.size() == 2) {   // move: the partner to the other side
-					qRight = !qRight;
-					m->leftExpander.module = m->rightExpander.module = NULL; m->leftExpander.moduleId = m->rightExpander.moduleId = -1;
-					q->leftExpander.module = q->rightExpander.module = NULL; q->leftExpander.moduleId = q->rightExpander.moduleId = -1;
-					if (qRight) linkLR(m, q); else linkLR(q, m);
-					note("patch: partner moved to the %s", qRight ? "right" : "left");
-				}
-				else if (what < 72 && mods.size() == 2) {   // remove the partner, as Engine::removeModule does
-					note("patch: partner removed");
-					for (size_t c = 0; c < cables.size();) {
-						if (cables[c].om == q || cables[c].im == q) {
-							if (cables[c].im == m) { m->inputs[cables[c].i].setChannels(0); portEvent(m, cables[c].i, false); }
-							cables.erase(cables.begin() + c);
+		int64_t frame = 0;
+		while (frame < perPartner) {
+			int what = f.pick(100);
+			engine::Module* t = row[f.pick((int) row.size())];
+			if (what < 30 && !t->params.empty()) {
+				int i = f.pick((int) t->params.size());
+				engine::ParamQuantity* pq = t->getParamQuantity(i);
+				float lo = pq ? pq->minValue : 0.f, hi = pq ? pq->maxValue : 1.f;
+				float v = (float) (lo + (hi - lo) * f.uni());
+				if (f.pick(8) == 0) v = f.pick(2) ? lo : hi;
+				if (pq) pq->setValue(v); else t->params[i].setValue(v);
+			}
+			else if (what < 44) addCable();
+			else if (what < 52 && !cables.empty()) {
+				int c = f.pick((int) cables.size());
+				eng->removeCable(cables[c]); delete cables[c]; cables.erase(cables.begin() + c);
+				note("patch: cable removed");
+			}
+			else if (what < 57 && row.size() > 1) {   // move: reverse the row (the partners change sides)
+				std::reverse(row.begin(), row.end());
+				linkRow(row);
+				note("patch: modules moved (row reversed)");
+			}
+			else if (what < 62 && row.size() > 1) {   // remove a partner (never the module under test)
+				size_t k = f.pick((int) row.size());
+				if (row[k] == m) k = (k + 1) % row.size();
+				engine::Module* q = row[k];
+				removeCablesOf(q);
+				row.erase(row.begin() + k);
+				linkRow(row);
+				eng->removeModule(q);
+				delete q;
+				note("patch: partner removed");
+			}
+			else if (what < 67 && row.size() < 4) addPartner();
+			else if (what < 70) {   // clear: everything but the module under test, then rebuild
+				note("patch: cleared and rebuilt");
+				for (engine::Cable* c : cables) { eng->removeCable(c); delete c; }
+				cables.clear();
+				for (engine::Module* x : row) if (x != m) { eng->removeModule(x); delete x; }
+				row.assign(1, m);
+				linkRow(row);
+				addPartner();
+				for (int k = 0; k < 3; k++) addCable();
+			}
+			else if (what < 76) {   // copy / paste: this module's state into a same-model partner, else into itself
+				engine::Module* dst = m;
+				for (engine::Module* x : row) if (x != m && x->model == m->model) dst = x;
+				note("patch: paste state into %s", dst == m ? "A" : "B");
+				json_t* j = eng->moduleToJson(m);
+				eng->moduleFromJson(dst, j);
+				json_decref(j);
+			}
+			else if (what < 80) { note("patch: reset"); eng->resetModule(t); }
+			else if (what < 84) { note("patch: randomize"); eng->randomizeModule(t); }
+			else if (what < 87) { bool b = !t->isBypassed(); note("patch: bypass %d", (int) b); eng->bypassModule(t, b); }
+			else if (what < 91) { float sr = RATES[f.pick(NRATES)] * (f.pick(4) ? 1.f : 8000.f / 11025.f); note("patch: sample rate %.0f", sr); eng->setSampleRate(sr); }
+			else if (what < 95) { int n = 1 + f.pick(4); note("patch: engine threads %d", n); eng->setThreadCount(n); }
+			else {   // soak: a few seconds of audio, clocks on the free inputs
+				float sr = eng->getSampleRate();
+				int64_t len = std::min<int64_t>((int64_t) (sr * (1 + f.pick(3))), 300000);
+				note("patch: soak %lld frames at %.0f Hz", (long long) len, sr);
+				std::vector<std::pair<engine::Module*, int>> clocked;
+				for (engine::Module* x : row)
+					for (int i = 0; i < (int) x->inputs.size(); i++) {
+						bool cabled = false;
+						for (engine::Cable* c : cables) if (c->inputModule == x && c->inputId == i) cabled = true;
+						if (!cabled && f.pick(3) == 0) {
+							clocked.push_back(std::make_pair(x, i));
+							x->inputs[i].setChannels(1);
+							engine::Module::PortChangeEvent e; e.connecting = true; e.type = engine::Port::INPUT; e.portId = i; x->onPortChange(e);
 						}
-						else c++;
 					}
-					if (m->leftExpander.module == q) { m->leftExpander.module = NULL; m->leftExpander.moduleId = -1; }
-					if (m->rightExpander.module == q) { m->rightExpander.module = NULL; m->rightExpander.moduleId = -1; }
-					APP->engine->removeModule(q);
-					delete q;
-					q = NULL;
-					mods.pop_back();
+				float hz = 1.f + (float) f.pick(16);
+				for (int64_t k = 0; k < len; k += 64) {
+					float v = std::fmod((frame + k) * hz / sr, 1.f) < 0.5f ? 10.f : 0.f;
+					for (auto& ci : clocked) ci.first->inputs[ci.second].setVoltage(v);
+					eng->stepBlock(64);
 				}
-				else if (what < 76 && mods.size() == 1) {   // a new partner (same model) put back next to it
-					q = pm->createModule();
-					APP->engine->addModule(q);
-					mods.push_back(q);
-					if (qRight) linkLR(m, q); else linkLR(q, m);
-					note("patch: partner added again");
+				for (auto& ci : clocked) {
+					ci.first->inputs[ci.second].setChannels(0);
+					engine::Module::PortChangeEvent e; e.connecting = false; e.type = engine::Port::INPUT; e.portId = ci.second; ci.first->onPortChange(e);
 				}
-				else if (what < 82) {   // copy / paste: the module's state into the partner if it is the same model, else itself
-					engine::Module* dst = (mods.size() == 2 && q->model == m->model) ? q : m;
-					note("patch: paste state into %s", dst == m ? "A" : "B");
-					json_t* j = m->toJson();
-					dst->fromJson(j);
-					json_decref(j);
-				}
-				else if (what < 86) { note("patch: reset"); APP->engine->resetModule(t); }
-				else if (what < 90) { note("patch: randomize"); APP->engine->randomizeModule(t); }
-				else if (what < 93) { bool b = !t->isBypassed(); note("patch: bypass %d", (int) b); APP->engine->bypassModule(t, b); }
-				else {
-					sr = RATES[f.pick(NRATES)];
-					note("patch: sample rate %.0f", sr);
-					for (engine::Module* x : mods) {
-						engine::Module::SampleRateChangeEvent e; e.sampleRate = sr; e.sampleTime = 1.f / sr; x->onSampleRateChange(e);
-					}
-				}
+				frame += len;
 			}
-			engine::Module::ProcessArgs pa;
-			pa.sampleRate = sr; pa.sampleTime = 1.f / sr; pa.frame = frame;
-			for (engine::Module* x : mods) { if (x->isBypassed()) x->processBypass(pa); else x->process(pa); }
-			for (PatchCable& c : cables) {   // cables carry values to the next frame, as in Rack
-				int ch = c.om->outputs[c.o].getChannels();
-				c.im->inputs[c.i].setChannels(ch);
-				for (int k = 0; k < ch; k++) c.im->inputs[c.i].setVoltage(c.om->outputs[c.o].getVoltage(k), k);
-			}
-			for (engine::Module* x : mods) flipMessages(x);
+			int block = 32 + f.pick(512);
+			eng->stepBlock(block);
+			frame += block;
 		}
-		for (engine::Module* x : mods) { x->leftExpander.module = x->rightExpander.module = NULL; }
-		for (engine::Module* x : mods) { APP->engine->removeModule(x); delete x; }
+		eng->setThreadCount(1);
+		for (engine::Cable* c : cables) { eng->removeCable(c); delete c; }
+		for (engine::Module* x : row) { eng->removeModule(x); delete x; }
 	}
 	return 0;
 }

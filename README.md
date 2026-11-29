@@ -4,7 +4,7 @@ Fuzz **every module** of your VCV Rack 2 plugin on every push: the plugin is bui
 UBSan**, then each module gets thousands of random actions in its own process: knob moves (including exact
 min / max / default), 0–16 channel inputs, sample-rate jumps from 11 kHz to 768 kHz and back,
 reset / randomize / bypass, save + load values typed into param fields ("nan", "1e39", ...), small patches with partner modules side by side (expanders) and cables between them (and in strict mode NaN / Inf / ±1e9 V on inputs), and (optional) its **panel UI** in Rack's real window under Xvfb: the module
-browser preview with no module, knob drags, scrolls, keys, right-click menus and their items, and teardown.
+browser preview with no module, knob drags, scrolls, keys, right-click menus with their items, sliders and text fields, undo / redo, and teardown.
 
 A crash, memory error, undefined behaviour, hang, or a NaN on an output while the inputs are clean fails the job. The
 job summary shows a table per module and the crash details; the seed is printed, so any failure replays exactly.
@@ -93,7 +93,7 @@ if you want to choose when to update.
 | `seed` | random | Fixed seed; use the one from a failed run to replay it |
 | `ui` | `true` | Also fuzz each module's panel, menus and browser preview |
 | `hostile-inputs` | `false` | Strict mode: NaN / Inf / ±1e9 V into inputs after the first 40 % of each run, and integer wrap-around, negative shifts and NaN/Inf-to-int casts count as failures (most plugins, VCV's own included, do these somewhere, so expect findings) |
-| `patch` | `true` | After the solo run, put each module in small patches: partners from the same plugin to its left and right (so expanders connect), cables between them and back into itself, partner moved / removed / re-added, state pasted |
+| `patch` | `true` | After the solo run, put each module in small patches run by Rack's real engine: partners from the same plugin left and right (so expanders connect), real cables between them and back into itself, partners moved / removed / re-added, patch cleared and rebuilt, state pasted, sample rate 8–768 kHz, engine thread count 1–4, and soak runs (seconds of audio with clocks on free inputs) |
 | `threads` | `false` | Also run a ThreadSanitizer pass: Rack's audio thread and UI thread at once (knob changes, save, load, reset, drawing, mouse) to find timing bugs. A race that can corrupt memory (std:: containers / strings, frees, accesses wider than 8 bytes) fails; word-sized races (a panel reading a float process() writes) show as ⚠️ warnings; strict mode fails on every race |
 | `timeout` | `600` | Seconds per module per pass before it counts as a hang |
 | `ubsan-suppressions` | – | Your own UBSan suppressions file (added to the action's, which already skips the Rack SDK's `dsp/approx.hpp`) |
