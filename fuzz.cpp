@@ -482,6 +482,7 @@ static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 	for (int k = 0; k < 2 && !others.empty(); k++) partners.push_back(others[f.pick((int) others.size())]);
 	partners.push_back(model);   // a copy of itself side by side
 	int64_t perPartner = std::max<int64_t>(4000, samples / 2 / (int64_t) partners.size());
+	int64_t soakLeft = std::max<int64_t>(48000, samples);   // total soak frames for this module, all partners together
 	for (plugin::Model* pm : partners) {
 		note("patch: %s with %s", model->slug.c_str(), pm->slug.c_str());
 		eng->setSampleRate(48000.f);
@@ -576,9 +577,10 @@ static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 			else if (what < 87) { bool b = !t->isBypassed(); note("patch: bypass %d", (int) b); eng->bypassModule(t, b); }
 			else if (what < 91) { float sr = RATES[f.pick(NRATES)] * (f.pick(4) ? 1.f : 8000.f / 11025.f); note("patch: sample rate %.0f", sr); eng->setSampleRate(sr); }
 			else if (what < 95) { int n = 1 + f.pick(4); note("patch: engine threads %d", n); settings::threadCount = n; }   // the engine relaunches its workers on the next block
-			else {   // soak: a few seconds of audio, clocks on the free inputs
+			else if (soakLeft > 0) {   // soak: seconds of audio, clocks on the free inputs (one budget per module: ~2 s at 48 kHz)
 				float sr = eng->getSampleRate();
-				int64_t len = std::min<int64_t>((int64_t) (sr * (1 + f.pick(3))), 300000);
+				int64_t len = std::min<int64_t>((int64_t) (sr * (1 + f.pick(2))), soakLeft);
+				soakLeft -= len;
 				note("patch: soak %lld frames at %.0f Hz", (long long) len, sr);
 				std::vector<std::pair<engine::Module*, int>> clocked;
 				for (engine::Module* x : row)
