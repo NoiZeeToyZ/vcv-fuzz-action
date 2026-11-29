@@ -97,11 +97,17 @@ SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
 if command -v apt-get > /dev/null; then
 	pk="clang libjack-jackd2-dev libpulse-dev libasound2-dev unzip curl"
 	[ "$UI" = true ] && pk="$pk xvfb xauth libgl1 libglx0 libgl1-mesa-dri libglu1-mesa libx11-6 libxrandr2 libxinerama1 libxcursor1 libxi6 libgtk-3-0 zenity"
-	$SUDO apt-get update -qq > "$L/apt.log" 2>&1
-	# shellcheck disable=SC2086
-	$SUDO apt-get install -y -qq --no-install-recommends $pk >> "$L/apt.log" 2>&1 || {
-		# Ubuntu 24.04 renamed a few runtime packages (t64); install what exists one by one
-		for x in $pk libgtk-3-0t64; do $SUDO apt-get install -y -qq --no-install-recommends "$x" >> "$L/apt.log" 2>&1 || true; done; }
+	# Ubuntu's package mirrors fail now and then (wide test, Nov 29 2026: "cannot find -ljack"): retry, then check
+	for t in 1 2 3; do
+		$SUDO apt-get update -qq >> "$L/apt.log" 2>&1
+		# shellcheck disable=SC2086
+		$SUDO apt-get install -y -qq --no-install-recommends $pk >> "$L/apt.log" 2>&1 && break
+		# Ubuntu 24.04 renamed a few runtime packages (t64): install what exists one by one
+		for x in $pk libgtk-3-0t64; do $SUDO apt-get install -y -qq --no-install-recommends "$x" >> "$L/apt.log" 2>&1 || true; done
+		dpkg -s libjack-jackd2-dev libpulse-dev libasound2-dev clang > /dev/null 2>&1 && break
+		echo "apt-get try $t failed, retrying" >> "$L/apt.log"; sleep $((t * 10))
+	done
+	dpkg -s libjack-jackd2-dev libpulse-dev libasound2-dev > /dev/null 2>&1 || { tail -40 "$L/apt.log" > "$L/build.log"; die "apt-get could not install the JACK / PulseAudio / ALSA dev packages (Ubuntu mirror trouble?): re-run the job"; }
 fi
 # high kernel ASLR entropy can crash sanitizer runtimes at start-up on newer images (Gemini, Nov 2026): harmless if refused
 $SUDO sysctl -qw vm.mmap_rnd_bits=28 > /dev/null 2>&1 || true
