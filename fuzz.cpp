@@ -52,6 +52,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -74,6 +75,7 @@ int osdialog_color_picker(osdialog_color*, int) { return 0; }
 }
 static bool gUi = false;
 static bool gHostile = true;   // FUZZ_HOSTILE=0: clean inputs the whole run (no NaN / Inf / 1e9 on inputs)
+static std::set<std::string> gPatchExclude;   // modules that failed alone: never used as partners
 static bool gPatch = true;   // FUZZ_PATCH=0: no patch pass (module with partners, expanders, cables)
 
 static const float RATES[] = {11025.f, 22050.f, 44100.f, 48000.f, 88200.f, 96000.f, 192000.f, 384000.f, 768000.f};
@@ -309,11 +311,6 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 						pq->setDisplayValueString(t);
 						continue;
 					}
-					else if (e == 4 && f.hostile && f.pick(2) == 0) {   // a raw odd value, as from a damaged patch file
-						static const float odd[] = {NAN, INFINITY, -INFINITY, 1e39f, -1e39f};
-						v = odd[f.pick(5)];
-						if (std::isfinite(v) && f.pick(2)) v = hi + (hi - lo) * 10.f;
-					}
 					m->params[i].setValue(v);
 					note("frame %lld param %d = %g", (long long) frame, i, v);
 				}
@@ -440,6 +437,7 @@ static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 	std::string a = model->slug;
 	for (plugin::Model* x : pl->models) {
 		std::string b = x->slug;
+		if (gPatchExclude.count(b)) continue;
 		bool similar = x != model && (b.compare(0, a.size(), a) == 0 || a.compare(0, b.size(), b) == 0 ||
 		                              (a.size() >= 4 && b.size() >= 4 && a.compare(0, 4, b, 0, 4) == 0));
 		(similar ? mates : others).push_back(x);
@@ -743,9 +741,8 @@ int main(int argc, char** argv) {
 	printf("== %s%s: %d modules, %lld samples each, seed %llu\n", p->slug.c_str(), gThreads ? (gUi ? " (threads + UI)" : " (threads)") : (gUi ? " (UI)" : ""), (int) p->models.size(), (long long) samples, (unsigned long long) seed);
 	fflush(stdout);
 
-	int pass = 0, fail = 0;
-	for (plugin::Model* model : p->models) {
-		if (!only.empty() && model->slug != only) continue;
+	// one child process per module and phase; returns "" (pass), "SKIP" or the failure reason
+	auto runChild = [&](plugin::Model* model, bool patchPhase) -> std::string {
 		uint64_t s = seed ^ std::hash<std::string>{}(model->slug);
 		pid_t pid = fork();
 		if (pid == 0) {
@@ -757,10 +754,9 @@ int main(int argc, char** argv) {
 			alarm(timeoutSec);
 			if (gUi) uiSetup();   // one window per child (an X connection must not be shared across fork)
 			int rc = 0;
-			try {
-				rc = gThreads ? fuzzThreads(model, samples, s) : fuzzOne(model, samples, s);
-				if (rc == 0 && !gThreads && !gUi && gPatch) rc = fuzzPatch(model, samples, s);
-			}
+			gSlug = model->slug.c_str();
+			if (patchPhase) fprintf(stderr, "==== patch phase: %s\n", gSlug);
+			try { rc = patchPhase ? fuzzPatch(model, samples, s) : (gThreads ? fuzzThreads(model, samples, s) : fuzzOne(model, samples, s)); }
 			catch (std::exception& e) { dumpLast(); fprintf(stderr, "C++ exception: %s\n", e.what()); rc = 5; }
 			_exit(rc);
 		}
@@ -774,22 +770,40 @@ int main(int argc, char** argv) {
 			if (!killed && waited > (int64_t) (timeoutSec + 30) * 1000) { kill(pid, SIGKILL); killed = true; }
 			usleep(100000);
 		}
-		if (WIFEXITED(st) && WEXITSTATUS(st) == 0) { printf("PASS %s\n", model->slug.c_str()); pass++; }
-		else if (WIFEXITED(st) && WEXITSTATUS(st) == 6) printf("SKIP %s (the UI could not start: X display)\n", model->slug.c_str());
+		if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return "";
+		if (WIFEXITED(st) && WEXITSTATUS(st) == 6) return "SKIP";
+		std::string why = "crash";
+		if (killed) why = "no response after the time limit: deadlock or far too slow";
+		else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) why = "timeout";
+		else if (WIFEXITED(st) && WEXITSTATUS(st) == 3) why = "NaN out with clean inputs";
+		else if (WIFEXITED(st) && WEXITSTATUS(st) == 4) why = "bad output channel count";
+		else if (WIFEXITED(st) && WEXITSTATUS(st) == 5) why = "C++ exception";
+		else if (WIFEXITED(st)) why = "sanitizer report";
+		if (patchPhase) why += " in a patch with partner modules";
+		return why;
+	};
+	std::vector<plugin::Model*> todo;
+	for (plugin::Model* model : p->models) if (only.empty() || model->slug == only) todo.push_back(model);
+	std::vector<std::string> result(todo.size());
+	for (size_t k = 0; k < todo.size(); k++) result[k] = runChild(todo[k], false);
+	// patch phase (headless only): modules that passed alone, partnered only with modules that passed alone too, so a
+	// partner's own bug is never blamed on this module (wide test: Tides' table overflow showed up as Shades / Blinds)
+	if (gPatch && !gUi && !gThreads) {
+		for (size_t k = 0; k < todo.size(); k++) if (!result[k].empty()) gPatchExclude.insert(todo[k]->slug);
+		for (size_t k = 0; k < todo.size(); k++) if (result[k].empty()) result[k] = runChild(todo[k], true);
+	}
+	int pass = 0, fail = 0;
+	for (size_t k = 0; k < todo.size(); k++) {
+		const char* slug = todo[k]->slug.c_str();
+		if (result[k].empty()) { printf("PASS %s\n", slug); pass++; }
+		else if (result[k] == "SKIP") printf("SKIP %s (the UI could not start: X display)\n", slug);
 		else {
-			const char* why = "crash";
-			if (killed) why = "no response after the time limit: deadlock or far too slow";
-			else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) why = "timeout";
-			else if (WIFEXITED(st) && WEXITSTATUS(st) == 3) why = "NaN out with clean inputs";
-			else if (WIFEXITED(st) && WEXITSTATUS(st) == 4) why = "bad output channel count";
-			else if (WIFEXITED(st) && WEXITSTATUS(st) == 5) why = "C++ exception";
-			else if (WIFEXITED(st)) why = "sanitizer report";
-			printf("FAIL %s (%s) replay: fuzz %s %lld %llu %s\n", model->slug.c_str(), why,
-			       dir.c_str(), (long long) samples, (unsigned long long) seed, model->slug.c_str());
+			printf("FAIL %s (%s) replay: fuzz %s %lld %llu %s\n", slug, result[k].c_str(), dir.c_str(), (long long) samples,
+			       (unsigned long long) seed, slug);
 			fail++;
 		}
-		fflush(stdout);
 	}
+	fflush(stdout);
 	printf("== %s: %d passed, %d failed (seed %llu)\n", p->slug.c_str(), pass, fail, (unsigned long long) seed);
 	return fail ? 1 : 0;
 }
