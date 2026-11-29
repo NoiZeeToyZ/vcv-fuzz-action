@@ -485,7 +485,7 @@ static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 	for (plugin::Model* pm : partners) {
 		note("patch: %s with %s", model->slug.c_str(), pm->slug.c_str());
 		eng->setSampleRate(48000.f);
-		eng->setThreadCount(1);
+		settings::threadCount = 1;   // the engine relaunches its workers on the next block
 		std::vector<engine::Module*> row;   // left to right; row contains m (the module under test) and its partners
 		std::vector<engine::Cable*> cables;
 		engine::Module* m = model->createModule();
@@ -575,7 +575,7 @@ static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 			else if (what < 84) { note("patch: randomize"); eng->randomizeModule(t); }
 			else if (what < 87) { bool b = !t->isBypassed(); note("patch: bypass %d", (int) b); eng->bypassModule(t, b); }
 			else if (what < 91) { float sr = RATES[f.pick(NRATES)] * (f.pick(4) ? 1.f : 8000.f / 11025.f); note("patch: sample rate %.0f", sr); eng->setSampleRate(sr); }
-			else if (what < 95) { int n = 1 + f.pick(4); note("patch: engine threads %d", n); eng->setThreadCount(n); }
+			else if (what < 95) { int n = 1 + f.pick(4); note("patch: engine threads %d", n); settings::threadCount = n; }   // the engine relaunches its workers on the next block
 			else {   // soak: a few seconds of audio, clocks on the free inputs
 				float sr = eng->getSampleRate();
 				int64_t len = std::min<int64_t>((int64_t) (sr * (1 + f.pick(3))), 300000);
@@ -607,7 +607,7 @@ static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 			eng->stepBlock(block);
 			frame += block;
 		}
-		eng->setThreadCount(1);
+		settings::threadCount = 1;   // the engine relaunches its workers on the next block
 		for (engine::Cable* c : cables) { eng->removeCable(c); delete c; }
 		for (engine::Module* x : row) { eng->removeModule(x); delete x; }
 	}
