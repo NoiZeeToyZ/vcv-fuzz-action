@@ -31,6 +31,10 @@ inputs:
     description: 'Strict mode: NaN, Inf and +-1e9 V into inputs after the first 40 % of each run, and integer wrap / negative shift / NaN-to-int count as failures: true or false.'
     required: false
     default: 'false'
+  threads:
+    description: 'Also run a ThreadSanitizer pass: the audio thread and the UI thread at once (knobs, save, menus, drawing): true or false.'
+    required: false
+    default: 'false'
   timeout:
     description: 'Time limit per module per pass, in seconds (a hang fails as timeout).'
     required: false
@@ -76,6 +80,7 @@ runs:
         FZ_UI: ${{ inputs.ui }}
         FZ_TIMEOUT: ${{ inputs.timeout }}
         FZ_HOSTILE: ${{ inputs.hostile-inputs }}
+        FZ_THREADS: ${{ inputs.threads }}
         FZ_UBSAN_SUPP: ${{ inputs.ubsan-suppressions }}
       run: bash "$GITHUB_ACTION_PATH/run.sh"
     - name: Upload fuzz logs

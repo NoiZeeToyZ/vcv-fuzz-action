@@ -43,6 +43,7 @@ Using git submodules? Add `with: { submodules: recursive }` to the checkout step
 | `seed` | random | Fixed seed; use the one from a failed run to replay it |
 | `ui` | `true` | Also fuzz each module's panel, menus and browser preview |
 | `hostile-inputs` | `false` | Strict mode: NaN / Inf / ±1e9 V into inputs after the first 40 % of each run, and integer wrap-around, negative shifts and NaN/Inf-to-int casts count as failures (most plugins, VCV's own included, do these somewhere, so expect findings) |
+| `threads` | `false` | Also run a ThreadSanitizer pass: Rack's audio thread and UI thread at once (knob changes, save, menus, drawing) to find timing bugs (data races) |
 | `timeout` | `600` | Seconds per module per pass before it counts as a hang |
 | `ubsan-suppressions` | – | Your own UBSan suppressions file (added to the action's, which already skips the Rack SDK's `dsp/approx.hpp`) |
 | `upload-logs` | `true` | Upload full logs as the `vcv-fuzz-logs` artifact |
@@ -73,7 +74,7 @@ UI pass). The last 40 actions before a crash are in the log.
 - The plugin must build with clang on Linux using the Rack SDK's `plugin.mk` (most do). The action passes the sanitizer
   flags through Rack's `EXTRA_FLAGS` / `EXTRA_LDFLAGS` and drops `-static-libstdc++` / `-static-libgcc` from its own SDK
   copy (one shared sanitizer runtime).
-- Not checked by default (strict mode turns them on): signed integer wrap-around, left shifts of negative values and NaN/Inf-to-int casts, which DSP code does on purpose all over. Memory errors, out-of-range indexes, null pointers, bad bool/enum values and NaN outputs are always checked. Rack's audio drivers and real MIDI devices are not exercised (the computer-keyboard and gamepad MIDI drivers are registered, as in Rack), and the audio thread and UI run on one thread, so true data races
+- Not checked by default (strict mode turns them on): signed integer wrap-around, left shifts of negative values and NaN/Inf-to-int casts, which DSP code does on purpose all over. Memory errors, out-of-range indexes, null pointers, bad bool/enum values and NaN outputs are always checked. Rack's audio drivers and real MIDI devices are not exercised (the computer-keyboard and gamepad MIDI drivers are registered, as in Rack), and in the normal passes the audio thread and UI run on one thread (turn on `threads: true` for a ThreadSanitizer pass that runs them at once), so without it true data races
   between them are not found.
 
 ## Security

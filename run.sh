@@ -21,9 +21,10 @@ finish() {   # $1 = pass | fail | error, $2 = one-line reason (error only)
 	[[ "$SEED" =~ ^[0-9]{1,19}$ ]] || SEED=""   # never echo an unvalidated input into outputs / the summary
 	SDKV=$(printf %s "${SDKV:-}" | tr -cd '0-9.' | cut -c1-12); SAMPLES=$(printf %s "${SAMPLES:-}" | tr -cd '0-9' | cut -c1-9)
 	UI=$(printf %s "${UI:-}" | tr -cd 'a-z' | cut -c1-8); HOSTILE=$(printf %s "${HOSTILE:-}" | tr -cd 'a-z' | cut -c1-8)
+	THREADS=$(printf %s "${THREADS:-}" | tr -cd 'a-z' | cut -c1-8)
 	out result "$1"; out passed "$PASSED"; out failed "$FAILED"; out seed "$SEED"; out logs "$L"
 	write_summary "$1" "${2:-}" > "$L/summary.md"
-	rm -f "$L/h.tsv" "$L/u.tsv"
+	rm -f "$L/h.tsv" "$L/u.tsv" "$L/t.tsv"
 	head -c 900000 "$L/summary.md" >> "$SUMMARY"   # GitHub caps one step's summary at 1 MiB
 	echo "vcv-fuzz: $1 ($PASSED passed, $FAILED failed, seed $SEED)${2:+: $2}"
 	exit 0
@@ -35,30 +36,34 @@ clean() { LC_ALL=C tr -cd '\11\12\40-\176' | sed 's/\t/    /g' | cut -c1-300 | s
 write_summary() {
 	echo "### VCV Rack fuzz: \`$SLUG\` — $( [ "$1" = pass ] && echo "✅ all $PASSED passed" || { [ "$1" = fail ] && echo "❌ $FAILED failed, $PASSED passed" || echo "⚠️ could not run"; } )"
 	echo
-	echo "Rack SDK $SDKV · $SAMPLES samples per module · seed \`$SEED\` · UI pass: $UI · NaN/Inf inputs: $HOSTILE · clang + ASan + UBSan"
+	echo "Rack SDK $SDKV · $SAMPLES samples per module · seed \`$SEED\` · UI pass: $UI · NaN/Inf inputs: $HOSTILE · threads (TSan): ${THREADS:-false} · clang + ASan + UBSan"
 	echo
 	if [ "$1" = error ]; then
 		echo "**Error:** $(printf '%s' "$2" | clean)"; echo
 		if [ -s "$L/build.log" ]; then echo '<details><summary>build log (last 60 lines)</summary>'; echo; echo '~~~'; tail -60 "$L/build.log" | clean; echo '~~~'; echo '</details>'; fi
 		return
 	fi
-	echo "| Module | Headless | UI |"; echo "|---|---|---|"
+	if [ "$THREADS" = true ]; then echo "| Module | Headless | UI | Threads |"; echo "|---|---|---|---|"; else echo "| Module | Headless | UI |"; echo "|---|---|---|"; fi
 	# slug <tab> PASS|FAIL <tab> reason, from the same line, then filtered to safe characters
 	tsv() { awk '/^(PASS|FAIL) /{ w=""; if (match($0, /\([^)]*\)/)) w=substr($0, RSTART+1, RLENGTH-2); print $2 "\t" $1 "\t" w }' "$1" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9_ /+\t\n-'; }
-	tsv "$L/headless.out" > "$L/h.tsv"; tsv "$L/ui.out" > "$L/u.tsv"
+	tsv "$L/headless.out" > "$L/h.tsv"; tsv "$L/ui.out" > "$L/u.tsv"; tsv "$L/threads.out" > "$L/t.tsv"
 	while IFS=$'\t' read -r m h why; do
 		u=$(awk -F'\t' -v m="$m" '$1==m{print $2; exit}' "$L/u.tsv")
 		uwhy=$(awk -F'\t' -v m="$m" '$1==m{print $3; exit}' "$L/u.tsv")
 		hc=$( [ "$h" = PASS ] && echo "✅" || echo "❌ $why" )
 		if [ "$UI" != true ]; then uc="–"; elif [ -z "$u" ]; then uc="(not run)"; elif [ "$u" = PASS ]; then uc="✅"; else uc="❌ $uwhy"; fi
-		echo "| \`$m\` | $hc | $uc |"
+		if [ "$THREADS" = true ]; then
+			t=$(awk -F'\t' -v m="$m" '$1==m{print $2; exit}' "$L/t.tsv"); twhy=$(awk -F'\t' -v m="$m" '$1==m{print $3; exit}' "$L/t.tsv")
+			if [ -z "$t" ]; then tc="(not run)"; elif [ "$t" = PASS ]; then tc="✅"; else tc="❌ $twhy"; fi
+			echo "| \`$m\` | $hc | $uc | $tc |"
+		else echo "| \`$m\` | $hc | $uc |"; fi
 	done < "$L/h.tsv"
 	echo
 	if [ "$FAILED" -gt 0 ]; then
-		for pass in headless ui; do
+		for pass in headless ui threads; do
 			[ -s "$L/$pass.err" ] && grep -q '^FAIL ' "$L/$pass.out" 2>/dev/null || continue
 			echo "<details><summary>$pass: sanitizer / crash details</summary>"; echo; echo '~~~'
-			grep -E -B2 -A25 'ERROR: |runtime error|TIMEOUT|NaN/Inf|C\+\+ exception|terminate called|last actions|channels$' "$L/$pass.err" | head -200 | clean
+			grep -E -B2 -A25 'ERROR: |WARNING: ThreadSanitizer|runtime error|TIMEOUT|NaN/Inf|C\+\+ exception|terminate called|last actions|channels$' "$L/$pass.err" | head -200 | clean
 			echo '~~~'; echo '</details>'; echo
 		done
 		echo "**Replay one module:** run the action again with \`seed: $SEED\` and \`samples: $SAMPLES\` (same result), or locally:"
@@ -78,6 +83,8 @@ UI="${FZ_UI:-true}"
 [[ "$UI" =~ ^(true|false)$ ]] || die "ui must be true or false"
 HOSTILE="${FZ_HOSTILE:-false}"
 [[ "$HOSTILE" =~ ^(true|false)$ ]] || die "hostile-inputs must be true or false"
+THREADS="${FZ_THREADS:-false}"
+[[ "$THREADS" =~ ^(true|false)$ ]] || die "threads must be true or false"
 TIMEOUT="${FZ_TIMEOUT:-600}"
 [[ "$TIMEOUT" =~ ^[0-9]{1,5}$ ]] && [ "$TIMEOUT" -ge 10 ] || die "timeout must be 10..99999 seconds per module"
 P=$(realpath -m "$WS/${FZ_PLUGIN_PATH:-.}")
@@ -190,8 +197,32 @@ if [ "$UI" = true ]; then
 	fi
 fi
 
+# ---- threads pass (opt-in): plugin + harness rebuilt with ThreadSanitizer; audio thread and UI thread at once ----
+if [ "$THREADS" = true ]; then
+	TSAN="-fsanitize=thread -fno-omit-frame-pointer -g -O1"
+	echo "::group::threads pass: rebuild $SLUG + harness with ThreadSanitizer"
+	clang++ -std=c++11 -Wno-deprecated-declarations -Wno-unknown-warning-option -Wno-vla-cxx-extension $TSAN -march=nehalem -I"$SDK/include" -I"$SDK/dep/include" "$A/fuzz.cpp" \
+		-L"$SDK" -Wl,-rpath,"$SDK" -rdynamic -lRack -Wl,--allow-shlib-undefined $AUDIOLIBS -ldl -pthread -o "$L/fuzz_tsan" > "$L/harness_tsan.log" 2>&1
+	make -C "$P" clean > /dev/null 2>&1
+	make -C "$P" -j"$(nproc)" RACK_DIR="$SDK" CC=clang CXX=clang++ EXTRA_FLAGS="$TSAN" EXTRA_LDFLAGS="$TSAN" > "$L/build_tsan.log" 2>&1; trc=$?
+	tail -5 "$L/build_tsan.log"; echo "::endgroup::"
+	if [ -x "$L/fuzz_tsan" ] && [ $trc -eq 0 ] && [ -f "$P/plugin.so" ]; then
+		export TSAN_OPTIONS="halt_on_error=1:report_signal_unsafe=0:second_deadlock_stack=1:exitcode=66:suppressions=$A/tsan.supp"
+		echo "::group::fuzz $SLUG (threads)"
+		if [ "$UI" = true ] && [ -n "${RS:-}" ] && [ -d "$RS/res" ] && command -v xvfb-run > /dev/null; then
+			PATH="$W/shim:$PATH" FUZZ_RACK_SYSTEM="$RS" FUZZ_UI=1 FUZZ_THREADS=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe FZ_TERR="$L/threads.err" \
+				xvfb-run -a -s "-screen 0 1600x1200x24 +extension GLX" bash -c 'exec "$@" 2> "$FZ_TERR"' _ "$L/fuzz_tsan" "$P" "$SAMPLES" "$SEED" > "$L/threads.out"
+		else
+			FUZZ_THREADS=1 "$L/fuzz_tsan" "$P" "$SAMPLES" "$SEED" > "$L/threads.out" 2> "$L/threads.err"
+		fi
+		cat "$L/threads.out"; echo "::endgroup::"
+	else
+		echo "::warning::threads pass skipped: the ThreadSanitizer build failed (logs: harness_tsan.log, build_tsan.log)"; THREADS="skipped"
+	fi
+fi
+
 # one universe of modules (any valid slug seen in either pass); a module passes only if it passed every pass that ran
-slugs() { cat "$L/headless.out" "$L/ui.out" 2>/dev/null | awk -v want="$1" '$1 ~ want && $2 ~ /^[A-Za-z0-9_-]+$/ { print $2 }' | sort -u; }
+slugs() { cat "$L/headless.out" "$L/ui.out" "$L/threads.out" 2>/dev/null | awk -v want="$1" '$1 ~ want && $2 ~ /^[A-Za-z0-9_-]+$/ { print $2 }' | sort -u; }
 mods=$(slugs '^(PASS|FAIL)$'); bad=$(slugs '^FAIL$')
 FAILED=$(comm -12 <(printf '%s\n' "$mods") <(printf '%s\n' "$bad") | grep -c .)
 PASSED=$(comm -23 <(printf '%s\n' "$mods") <(printf '%s\n' "$bad") | grep -c .)

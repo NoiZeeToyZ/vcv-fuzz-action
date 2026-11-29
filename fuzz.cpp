@@ -52,6 +52,9 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #if defined(__has_include)
 #if __has_include(<sanitizer/common_interface_defs.h>)
 #include <sanitizer/common_interface_defs.h>
@@ -69,6 +72,7 @@ char* osdialog_file(osdialog_file_action, const char*, const char*, osdialog_fil
 int osdialog_color_picker(osdialog_color*, int) { return 0; }
 }
 static bool gUi = false;
+static bool gThreads = false;   // FUZZ_THREADS=1: audio thread + UI thread at once (built with ThreadSanitizer)
 static bool gHostile = true;   // FUZZ_HOSTILE=0: clean inputs the whole run (no NaN / Inf / 1e9 on inputs)
 
 static const float RATES[] = {11025.f, 22050.f, 44100.f, 48000.f, 88200.f, 96000.f, 192000.f, 384000.f, 768000.f};
@@ -395,6 +399,81 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 	return 0;
 }
 
+// Threads mode (FUZZ_THREADS=1, harness + plugin built with -fsanitize=thread): like Rack, the engine runs the module on
+// an audio thread (Engine::stepBlock, with Rack's own engine locking) while this thread does what the UI thread does:
+// knob changes, sample-rate changes, reset / randomize / bypass, save + load through the engine, and with FUZZ_UI the
+// real panel (drawing, mouse, menus). ThreadSanitizer reports memory both threads touch without synchronisation.
+// Inputs stay unpatched here (the ASan passes fuzz them); Rack's by-design races on Param / Light / Port values are
+// suppressed in tsan.supp.
+static int fuzzThreads(plugin::Model* model, int64_t samples, uint64_t seed) {
+	gSlug = model->slug.c_str();
+	Fuzz f(seed);
+	APP->engine->setSampleRate(48000.f);
+	engine::Module* m = model->createModule();
+	APP->engine->addModule(m);
+	int64_t id = m->id;
+	note("threads: create, engine at 48000 Hz");
+	UiFuzz ui;
+	if (gUi) {
+		ui.mw = model->createModuleWidget(m);
+		APP->scene->rack->addModule(ui.mw);
+		ui.id = id;
+		APP->window->step();
+		APP->scene->rackScroll->zoomToModules();
+		APP->window->step();
+	}
+	// the audio thread steps the engine until this thread has done its share of UI-thread actions (samples / 256, like
+	// the UI pass); the real overlap of the two threads is what matters here, not the sample count
+	std::atomic<bool> stop(false);
+	std::thread audio([&]() { while (!stop) APP->engine->stepBlock(64); });
+	bool gone = false;
+	int64_t actions = samples / 256 < 20 ? 20 : samples / 256;
+	for (int64_t k = 0; k < actions; k++) {
+		if (!APP->engine->getModule(id)) { gone = true; break; }
+		int what = f.pick(100);
+		if (what < 45 && !m->params.empty()) {   // the UI thread sets params while the engine runs (Rack does exactly this)
+			int i = f.pick((int) m->params.size());
+			engine::ParamQuantity* pq = m->getParamQuantity(i);
+			float lo = pq ? pq->minValue : 0.f, hi = pq ? pq->maxValue : 1.f;
+			float v = (float) (lo + (hi - lo) * f.uni());
+			if (pq && pq->snapEnabled) v = std::round(v);
+			if (pq) pq->setValue(v); else m->params[i].setValue(v);
+			note("threads %lld: param %d = %g", (long long) k, i, v);
+		}
+		else if (what < 52) { float sr = RATES[f.pick(NRATES)]; note("threads %lld: sample rate %.0f", (long long) k, sr); APP->engine->setSampleRate(sr); }
+		else if (what < 56) { note("threads %lld: reset", (long long) k); APP->engine->resetModule(m); }
+		else if (what < 60) { note("threads %lld: randomize", (long long) k); APP->engine->randomizeModule(m); }
+		else if (what < 63) { bool b = !m->isBypassed(); note("threads %lld: bypass %d", (long long) k, (int) b); APP->engine->bypassModule(m, b); }
+		else if (what < 72) {   // autosave / save / undo: Rack serialises on the UI thread while the engine keeps running
+			note("threads %lld: save + load", (long long) k);
+			APP->engine->prepareSaveModule(m);
+			json_t* j = APP->engine->moduleToJson(m);
+			if (f.pick(3) == 0) APP->engine->moduleFromJson(m, j);
+			json_decref(j);
+		}
+		if (gUi) {
+			if (!ui.act(f, k)) { gone = true; break; }
+			APP->window->step();
+			if (!APP->scene->rack->getModule(ui.id)) { gone = true; break; }
+		}
+		else std::this_thread::sleep_for(std::chrono::microseconds(100 + f.pick(400)));
+	}
+	stop = true;
+	audio.join();
+	if (gone) { note("threads: the module was deleted by a menu item"); return 0; }
+	if (gUi) {
+		ui.closeMenus();
+		APP->window->step();
+		APP->scene->rack->removeModule(ui.mw);
+		delete ui.mw;
+		APP->window->step();
+		return 0;
+	}
+	APP->engine->removeModule(m);
+	delete m;
+	return 0;
+}
+
 int main(int argc, char** argv) {
 	if (argc < 2) { fprintf(stderr, "usage: fuzz <plugin folder> [samples] [seed] [slug]\n"); return 2; }
 	std::string dir = argv[1];
@@ -404,6 +483,7 @@ int main(int argc, char** argv) {
 	int timeoutSec = getenv("FUZZ_TIMEOUT") ? atoi(getenv("FUZZ_TIMEOUT")) : 600;
 	gUi = getenv("FUZZ_UI") && atoi(getenv("FUZZ_UI"));
 	if (getenv("FUZZ_HOSTILE") && !atoi(getenv("FUZZ_HOSTILE"))) gHostile = false;
+	gThreads = getenv("FUZZ_THREADS") && atoi(getenv("FUZZ_THREADS"));
 	if (getenv("FUZZ_RACK_SYSTEM")) asset::systemDir = getenv("FUZZ_RACK_SYSTEM");   // Rack's res/ (fonts, ComponentLibrary)
 
 	random::init();
@@ -457,7 +537,7 @@ int main(int argc, char** argv) {
 		json_decref(pj);
 	}
 	plugin::plugins.push_back(p);   // Rack's load (moduleFromJson) finds a module by plugin + model slug in this list
-	printf("== %s%s: %d modules, %lld samples each, seed %llu\n", p->slug.c_str(), gUi ? " (UI)" : "", (int) p->models.size(), (long long) samples, (unsigned long long) seed);
+	printf("== %s%s: %d modules, %lld samples each, seed %llu\n", p->slug.c_str(), gThreads ? (gUi ? " (threads + UI)" : " (threads)") : (gUi ? " (UI)" : ""), (int) p->models.size(), (long long) samples, (unsigned long long) seed);
 	fflush(stdout);
 
 	int pass = 0, fail = 0;
@@ -474,7 +554,7 @@ int main(int argc, char** argv) {
 			alarm(timeoutSec);
 			if (gUi) uiSetup();   // one window per child (an X connection must not be shared across fork)
 			int rc = 0;
-			try { rc = fuzzOne(model, samples, s); }
+			try { rc = gThreads ? fuzzThreads(model, samples, s) : fuzzOne(model, samples, s); }
 			catch (std::exception& e) { dumpLast(); fprintf(stderr, "C++ exception: %s\n", e.what()); rc = 5; }
 			_exit(rc);
 		}

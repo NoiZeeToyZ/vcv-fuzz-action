@@ -1,0 +1,14 @@
+# ThreadSanitizer suppressions shipped with vcv-fuzz-action (threads: true).
+# Rack's own design: param, light and port values are plain floats that one thread writes and the other reads.
+race:rack::engine::Param::
+race:rack::engine::ParamQuantity::
+race:rack::engine::Light::
+race:rack::engine::Port::
+race:rack::engine::Module::isBypassed
+# Rack itself and the software GL / X stack are not instrumented: reports raised from inside them are not the plugin's
+called_from_lib:libRack.so
+called_from_lib:libGLX
+called_from_lib:libGL.so
+called_from_lib:libgallium
+called_from_lib:swrast_dri.so
+called_from_lib:libLLVM
