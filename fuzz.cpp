@@ -12,7 +12,7 @@
 // Per module:
 //   phase 1 (first 40 %): clean inputs (finite +-12 V, 0, -0, tiny values, gates / clocks); any NaN / Inf on an output
 //            here is a FAIL ("NaN out with clean inputs": a silent bug ASan can't see)
-//   phase 2: hostile inputs too (NaN, +-Inf, +-1e9)
+//   phase 2: hostile inputs too (NaN, +-Inf, +-1e9); FUZZ_HOSTILE=0 keeps inputs clean the whole run
 //   actions every 32-544 samples: knobs / switches (random, and 20 % exact min / max / default), 0-16 channels on inputs
 //   (with onPortChange like a real cable), sample-rate jumps up AND down 11.025k .. 768k, reset, randomize, bypass on /
 //   off, save -> load, load of an empty "data" object (an old / foreign patch).
@@ -58,6 +58,7 @@ char* osdialog_file(osdialog_file_action, const char*, const char*, osdialog_fil
 int osdialog_color_picker(osdialog_color*, int) { return 0; }
 }
 static bool gUi = false;
+static bool gHostile = true;   // FUZZ_HOSTILE=0: clean inputs the whole run (no NaN / Inf / 1e9 on inputs)
 
 static const float RATES[] = {11025.f, 22050.f, 44100.f, 48000.f, 88200.f, 96000.f, 192000.f, 384000.f, 768000.f};
 static const int NRATES = sizeof(RATES) / sizeof(RATES[0]);
@@ -127,14 +128,20 @@ struct UiFuzz {
 					if (ui::Menu* mn = dynamic_cast<ui::Menu*>(mc)) found = mn;
 		return found;
 	}
-	void closeMenus() {   // remove every open menu overlay from the scene now (not requestDelete: that waits a frame)
+	void closeMenus() {   // remove every open menu (overlay, or a bare Menu some plugins add) from the scene now
 		std::vector<widget::Widget*> open;
 		for (widget::Widget* c : APP->scene->children)
-			if (dynamic_cast<ui::MenuOverlay*>(c)) open.push_back(c);
-		for (widget::Widget* c : open) { APP->scene->removeChild(c); delete c; }
-		if (!open.empty()) note("UI closed %d open menu(s) before teardown", (int) open.size());
+			if (dynamic_cast<ui::MenuOverlay*>(c) || dynamic_cast<ui::Menu*>(c)) open.push_back(c);
 		menuClicks = 0;
-		if (dragLeft > 0) { APP->event->handleButton(mouse, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0); dragLeft = 0; }   // end a knob drag too
+		// end every interaction through EventState's own setters (drag end, leave: widgets free their own tooltips) rather
+		// than a synthetic mouse-up that could click something (Gemini review, Nov 29 2026)
+		APP->event->setDraggedWidget(NULL, 0);
+		APP->event->setDragHoveredWidget(NULL);
+		APP->event->setSelectedWidget(NULL);
+		APP->event->setHoveredWidget(NULL);
+		dragLeft = 0;
+		for (widget::Widget* c : open) { APP->scene->removeChild(c); delete c; }   // ~Widget finalizes EventState pointers
+		if (!open.empty()) note("UI closed %d open menu(s) before teardown", (int) open.size());
 	}
 	void click(math::Vec p, int button) {
 		APP->event->handleHover(p, p.minus(mouse)); mouse = p;
@@ -240,7 +247,7 @@ static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
 	std::vector<InputPlan> plan(m->inputs.size());
 	int64_t nextAction = 0, cleanEnd = samples * 4 / 10;
 	for (int64_t frame = 0; frame < samples; frame++) {
-		f.hostile = frame >= cleanEnd;
+		f.hostile = gHostile && frame >= cleanEnd;
 		if (frame >= nextAction) {
 			nextAction = frame + 32 + f.pick(512);
 			int what = f.pick(100);
@@ -364,6 +371,7 @@ int main(int argc, char** argv) {
 	std::string only = argc > 4 ? argv[4] : "";
 	int timeoutSec = getenv("FUZZ_TIMEOUT") ? atoi(getenv("FUZZ_TIMEOUT")) : 600;
 	gUi = getenv("FUZZ_UI") && atoi(getenv("FUZZ_UI"));
+	if (getenv("FUZZ_HOSTILE") && !atoi(getenv("FUZZ_HOSTILE"))) gHostile = false;
 	if (getenv("FUZZ_RACK_SYSTEM")) asset::systemDir = getenv("FUZZ_RACK_SYSTEM");   // Rack's res/ (fonts, ComponentLibrary)
 
 	random::init();
@@ -388,6 +396,7 @@ int main(int argc, char** argv) {
 	}
 	void* h = dlopen((dir + "/plugin.so").c_str(), RTLD_NOW | RTLD_LOCAL);   // never dlclose'd (keeps ASan stacks readable)
 	if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 2; }
+	p->handle = h;
 	auto init = (void (*)(plugin::Plugin*)) dlsym(h, "init");
 	if (!init) { fprintf(stderr, "no init() in plugin.so\n"); return 2; }
 	init(p);

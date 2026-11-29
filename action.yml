@@ -27,6 +27,10 @@ inputs:
     description: 'Also fuzz each module panel (ModuleWidget, menus, browser preview) in Rack under Xvfb: true or false.'
     required: false
     default: 'true'
+  hostile-inputs:
+    description: 'Strict mode: after the first 40 % of each run, also send NaN, Inf and +-1e9 V into inputs: true or false.'
+    required: false
+    default: 'false'
   timeout:
     description: 'Time limit per module per pass, in seconds (a hang fails as timeout).'
     required: false
@@ -71,6 +75,7 @@ runs:
         FZ_SEED: ${{ inputs.seed }}
         FZ_UI: ${{ inputs.ui }}
         FZ_TIMEOUT: ${{ inputs.timeout }}
+        FZ_HOSTILE: ${{ inputs.hostile-inputs }}
         FZ_UBSAN_SUPP: ${{ inputs.ubsan-suppressions }}
       run: bash "$GITHUB_ACTION_PATH/run.sh"
     - name: Upload fuzz logs

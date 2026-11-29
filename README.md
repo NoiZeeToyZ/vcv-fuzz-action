@@ -2,8 +2,8 @@
 
 Fuzz **every module** of your VCV Rack 2 plugin on every push: the plugin is built with **clang + AddressSanitizer +
 UBSan**, then each module gets thousands of random actions in its own process: knob moves (including exact
-min / max / default), 0–16 channel inputs, NaN / Inf / huge voltages, sample-rate jumps from 11 kHz to 768 kHz and back,
-reset / randomize / bypass, save + load, and (optional) its **panel UI** in Rack's real window under Xvfb: the module
+min / max / default), 0–16 channel inputs, sample-rate jumps from 11 kHz to 768 kHz and back,
+reset / randomize / bypass, save + load (and in strict mode NaN / Inf / ±1e9 V on inputs), and (optional) its **panel UI** in Rack's real window under Xvfb: the module
 browser preview with no module, knob drags, scrolls, keys, right-click menus and their items, and teardown.
 
 A crash, memory error, undefined behaviour, hang, or a NaN on an output while the inputs are clean fails the job. The
@@ -42,8 +42,9 @@ Using git submodules? Add `with: { submodules: recursive }` to the checkout step
 | `samples` | `100000` | Audio samples per module per pass (more = deeper and slower) |
 | `seed` | random | Fixed seed; use the one from a failed run to replay it |
 | `ui` | `true` | Also fuzz each module's panel, menus and browser preview |
+| `hostile-inputs` | `false` | Strict mode: after the first 40 % of each run, also send NaN / Inf / ±1e9 V into inputs (most plugins, VCV's own included, cast such values to int somewhere: undefined behaviour, so expect findings) |
 | `timeout` | `600` | Seconds per module per pass before it counts as a hang |
-| `ubsan-suppressions` | – | Your own UBSan suppressions file for vendored third-party code |
+| `ubsan-suppressions` | – | Your own UBSan suppressions file (added to the action's, which already skips the Rack SDK's `dsp/approx.hpp`) |
 | `upload-logs` | `true` | Upload full logs as the `vcv-fuzz-logs` artifact |
 | `artifact-name` | `vcv-fuzz-logs` | Artifact name (make it unique per matrix job) |
 

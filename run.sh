@@ -37,25 +37,28 @@ if [ -z "$SEED" ]; then SEED=$(( $(od -An -N4 -tu4 /dev/urandom) + 1 )); fi
 [[ "$SEED" =~ ^[1-9][0-9]{0,18}$ ]] || die "seed must be empty (random) or a whole number from 1 (up to 19 digits)"
 UI="${FZ_UI:-true}"
 [[ "$UI" =~ ^(true|false)$ ]] || die "ui must be true or false"
+HOSTILE="${FZ_HOSTILE:-false}"
+[[ "$HOSTILE" =~ ^(true|false)$ ]] || die "hostile-inputs must be true or false"
 TIMEOUT="${FZ_TIMEOUT:-600}"
 [[ "$TIMEOUT" =~ ^[0-9]{1,5}$ ]] && [ "$TIMEOUT" -ge 10 ] || die "timeout must be 10..99999 seconds per module"
 P=$(realpath -m "$WS/${FZ_PLUGIN_PATH:-.}")
 case "$P/" in "$(realpath -m "$WS")/"*) ;; *) die "plugin-path must stay inside the workspace" ;; esac
 [ -f "$P/Makefile" ] && [ -f "$P/plugin.json" ] || die "no Makefile + plugin.json in plugin-path '${FZ_PLUGIN_PATH:-.}' (check out the plugin repo first; submodules: actions/checkout with submodules: recursive)"
-SUPP="$A/ubsan.supp"
+SUPP="$W/ubsan.supp"; cp "$A/ubsan.supp" "$SUPP"   # the action's defaults + the caller's own file, if any
 if [ -n "${FZ_UBSAN_SUPP:-}" ]; then
-	SUPP=$(realpath -m "$WS/$FZ_UBSAN_SUPP")
-	case "$SUPP" in "$(realpath -m "$WS")/"*) ;; *) die "ubsan-suppressions must stay inside the workspace" ;; esac
-	[ -f "$SUPP" ] || die "ubsan-suppressions file not found: $FZ_UBSAN_SUPP"
+	US=$(realpath -m "$WS/$FZ_UBSAN_SUPP")
+	case "$US" in "$(realpath -m "$WS")/"*) ;; *) die "ubsan-suppressions must stay inside the workspace" ;; esac
+	[ -f "$US" ] || die "ubsan-suppressions file not found: $FZ_UBSAN_SUPP"
+	{ echo; cat "$US"; } >> "$SUPP"
 fi
 SLUG=$(python3 -c 'import json,re,sys; s=json.load(open(sys.argv[1])).get("slug",""); print(re.sub(r"[^A-Za-z0-9_-]","",str(s))[:64] or "?")' "$P/plugin.json" 2>/dev/null || echo "?")
 
 # ---- the summary (markdown); everything from the plugin is untrusted: slugs filtered, logs in fenced blocks ----
-clean() { LC_ALL=C tr -cd '\11\12\40-\176' | cut -c1-300 | sed 's/^\( *\)~~~/\1~ ~~/'; }   # printable ASCII, short lines, no fence breaks
+clean() { LC_ALL=C tr -cd '\11\12\40-\176' | sed 's/\t/    /g' | cut -c1-300 | sed 's/^\( *\)~~~/\1~ ~~/'; }   # printable ASCII, short lines, no fence breaks
 write_summary() {
 	echo "### VCV Rack fuzz: \`$SLUG\` — $( [ "$1" = pass ] && echo "✅ all $PASSED passed" || { [ "$1" = fail ] && echo "❌ $FAILED failed, $PASSED passed" || echo "⚠️ could not run"; } )"
 	echo
-	echo "Rack SDK $SDKV · $SAMPLES samples per module · seed \`$SEED\` · UI pass: $UI · clang + ASan + UBSan"
+	echo "Rack SDK $SDKV · $SAMPLES samples per module · seed \`$SEED\` · UI pass: $UI · NaN/Inf inputs: $HOSTILE · clang + ASan + UBSan"
 	echo
 	if [ "$1" = error ]; then
 		echo "**Error:** $(printf '%s' "$2" | clean)"; echo
@@ -123,7 +126,7 @@ SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
 
 # ---- harness ----
 echo "::group::build fuzz harness ($(clang++ --version | head -1))"
-clang++ -std=c++11 -Wno-deprecated-declarations $SAN -march=nehalem -I"$SDK/include" -I"$SDK/dep/include" "$A/fuzz.cpp" \
+clang++ -std=c++11 -Wno-deprecated-declarations -Wno-unknown-warning-option -Wno-vla-cxx-extension $SAN -march=nehalem -I"$SDK/include" -I"$SDK/dep/include" "$A/fuzz.cpp" \
 	-L"$SDK" -Wl,-rpath,"$SDK" -rdynamic -lRack -Wl,--allow-shlib-undefined -ljack -lpulse-simple -lpulse -lasound -ldl -pthread \
 	-o "$L/fuzz" > "$L/harness.log" 2>&1
 tail -20 "$L/harness.log"; echo "::endgroup::"
@@ -140,7 +143,7 @@ tail -15 "$L/build.log"; echo "::endgroup::"
 
 export ASAN_OPTIONS="abort_on_error=1:halt_on_error=1:detect_leaks=0:alloc_dealloc_mismatch=0:detect_stack_use_after_return=1:symbolize=1"
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1:report_error_type=1:suppressions=$SUPP"
-export FUZZ_TIMEOUT="$TIMEOUT"
+export FUZZ_TIMEOUT="$TIMEOUT" FUZZ_HOSTILE=$( [ "$HOSTILE" = true ] && echo 1 || echo 0 )
 
 # ---- headless pass ----
 echo "::group::fuzz $SLUG (headless)"
@@ -163,9 +166,9 @@ if [ "$UI" = true ]; then
 	fi
 fi
 
-# a module passes only if it passed every pass that ran
-mods=$(grep -E '^(PASS|FAIL) ' "$L/headless.out" | awk '{print $2}' | sort -u)
-bad=$(cat "$L/headless.out" "$L/ui.out" 2>/dev/null | grep '^FAIL ' | awk '{print $2}' | sort -u)
-FAILED=$(printf '%s\n' "$bad" | grep -c .)
-PASSED=$(( $(printf '%s\n' "$mods" | grep -c .) - $(comm -12 <(printf '%s\n' "$mods") <(printf '%s\n' "$bad") | grep -c .) ))
+# one universe of modules (any valid slug seen in either pass); a module passes only if it passed every pass that ran
+slugs() { cat "$L/headless.out" "$L/ui.out" 2>/dev/null | awk -v want="$1" '$1 ~ want && $2 ~ /^[A-Za-z0-9_-]+$/ { print $2 }' | sort -u; }
+mods=$(slugs '^(PASS|FAIL)$'); bad=$(slugs '^FAIL$')
+FAILED=$(comm -12 <(printf '%s\n' "$mods") <(printf '%s\n' "$bad") | grep -c .)
+PASSED=$(comm -23 <(printf '%s\n' "$mods") <(printf '%s\n' "$bad") | grep -c .)
 [ "$FAILED" -eq 0 ] && finish pass || finish fail

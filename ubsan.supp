@@ -13,3 +13,7 @@ shift-base:libunicode
 signed-integer-overflow:dtoa
 shift-base:dtoa
 alignment:dtoa
+# The Rack SDK's own dsp/approx.hpp (approxExp2 etc.) shifts negative ints and casts +-Inf to int by design: code a plugin
+# developer can't change. Their callers' NaN / Inf handling is still checked (NaN outputs with clean inputs fail).
+shift-base:approx.hpp
+float-cast-overflow:approx.hpp
