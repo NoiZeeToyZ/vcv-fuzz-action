@@ -1,4 +1,4 @@
-# VCV Rack Module Fuzzer (GitHub Action)
+# Module Fuzzer for VCV Rack (GitHub Action)
 
 Fuzz **every module** of your VCV Rack 2 plugin on every push: the plugin is built with **clang + AddressSanitizer +
 UBSan**, then each module gets thousands of random actions in its own process: knob moves (including exact
@@ -67,7 +67,7 @@ UI pass). The last 40 actions before a crash are in the log.
 
 ## Requirements and limits
 
-- **Linux x64 runners only** (`ubuntu-24.04` or `ubuntu-22.04`). macOS / Windows jobs stop with a clear error; the
+- **Linux x64 runners only**: `ubuntu-24.04` (recommended), `ubuntu-26.04` (= `ubuntu-latest` since Nov 2026) or `ubuntu-22.04` (retiring April 2027). macOS / Windows jobs stop with a clear error; the
   sanitizer build of your Linux plugin finds the same memory bugs that crash it on every platform.
 - The plugin must build with clang on Linux using the Rack SDK's `plugin.mk` (most do). The action passes the sanitizer
   flags through Rack's `EXTRA_FLAGS` / `EXTRA_LDFLAGS` and drops `-static-libstdc++` / `-static-libgcc` from its own SDK
@@ -94,5 +94,7 @@ GPL-3.0-or-later (see `LICENSE`), because the harness links VCV Rack's `libRack.
 Using the action in CI places **no licence obligation on your plugin**: the action runs as a separate tool on the CI
 machine and nothing from it is built into or shipped with your plugin. (Your plugin's own licence situation with VCV
 Rack is unchanged.) Not legal advice.
+
+VCV and VCV Rack are trademarks of VCV; this project is not affiliated with or endorsed by VCV.
 
 Made by [NoiZee ToyZ](https://github.com/NoiZeeToyZ). Found a module the fuzzer handles wrongly? Open an issue.

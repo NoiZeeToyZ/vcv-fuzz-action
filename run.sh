@@ -97,6 +97,8 @@ if command -v apt-get > /dev/null; then
 		# Ubuntu 24.04 renamed a few runtime packages (t64); install what exists one by one
 		for x in $pk libgtk-3-0t64; do $SUDO apt-get install -y -qq --no-install-recommends "$x" >> "$L/apt.log" 2>&1 || true; done; }
 fi
+# high kernel ASLR entropy can crash sanitizer runtimes at start-up on newer images (Gemini, Nov 2026): harmless if refused
+$SUDO sysctl -qw vm.mmap_rnd_bits=28 > /dev/null 2>&1 || true
 command -v clang++ > /dev/null || die "clang++ not found (apt-get install clang failed; see apt.log in the logs artifact)"
 
 # ---- Rack SDK (and Rack Free's res/ for the UI pass) into the runner's temp folder ----

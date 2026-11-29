@@ -1,5 +1,5 @@
 # vcv-fuzz-action (NoiZee ToyZ). SPDX-License-Identifier: GPL-3.0-or-later
-name: 'VCV Rack Module Fuzzer'
+name: 'Module Fuzzer for VCV Rack'
 description: 'Fuzz every module of a VCV Rack 2 plugin with ASan + UBSan: knobs, poly + NaN inputs, sample rates, save/load, panel UI.'
 author: 'NoiZee ToyZ (Nicholas Kollmann)'
 branding:
