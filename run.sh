@@ -207,7 +207,7 @@ if [ "$THREADS" = true ]; then
 	make -C "$P" -j"$(nproc)" RACK_DIR="$SDK" CC=clang CXX=clang++ EXTRA_FLAGS="$TSAN" EXTRA_LDFLAGS="$TSAN" > "$L/build_tsan.log" 2>&1; trc=$?
 	tail -5 "$L/build_tsan.log"; echo "::endgroup::"
 	if [ -x "$L/fuzz_tsan" ] && [ $trc -eq 0 ] && [ -f "$P/plugin.so" ]; then
-		export TSAN_OPTIONS="halt_on_error=1:report_signal_unsafe=0:second_deadlock_stack=1:exitcode=66:suppressions=$A/tsan.supp"
+		export TSAN_OPTIONS="halt_on_error=1:report_signal_unsafe=0:detect_deadlocks=0:exitcode=66:suppressions=$A/tsan.supp"
 		echo "::group::fuzz $SLUG (threads)"
 		if [ "$UI" = true ] && [ -n "${RS:-}" ] && [ -d "$RS/res" ] && command -v xvfb-run > /dev/null; then
 			PATH="$W/shim:$PATH" FUZZ_RACK_SYSTEM="$RS" FUZZ_UI=1 FUZZ_THREADS=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe FZ_TERR="$L/threads.err" \

@@ -8,3 +8,7 @@ race:rack::engine::Module::isBypassed
 # Rack itself is not instrumented: interceptor reports raised from inside it are not the plugin's.
 # (Each called_from_lib pattern must match exactly one loaded library, or TSan stops: keep these specific.)
 called_from_lib:libRack.so
+# The X / GL stack (Xvfb, Mesa llvmpipe) takes its own locks in its own order; lock-order checks are off (detect_deadlocks=0)
+race:libX11.so
+race:libGLX
+race:libgallium
