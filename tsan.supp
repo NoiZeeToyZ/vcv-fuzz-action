@@ -5,10 +5,6 @@ race:rack::engine::ParamQuantity::
 race:rack::engine::Light::
 race:rack::engine::Port::
 race:rack::engine::Module::isBypassed
-# Rack itself and the software GL / X stack are not instrumented: reports raised from inside them are not the plugin's
+# Rack itself is not instrumented: interceptor reports raised from inside it are not the plugin's.
+# (Each called_from_lib pattern must match exactly one loaded library, or TSan stops: keep these specific.)
 called_from_lib:libRack.so
-called_from_lib:libGLX
-called_from_lib:libGL.so
-called_from_lib:libgallium
-called_from_lib:swrast_dri.so
-called_from_lib:libLLVM
