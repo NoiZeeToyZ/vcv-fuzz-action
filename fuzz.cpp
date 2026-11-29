@@ -391,9 +391,20 @@ int main(int argc, char** argv) {
 	auto init = (void (*)(plugin::Plugin*)) dlsym(h, "init");
 	if (!init) { fprintf(stderr, "no init() in plugin.so\n"); return 2; }
 	init(p);
-	if (pj) {
-		try { p->modulesFromJson(pj); }
-		catch (std::exception& e) { fprintf(stderr, "WARN: plugin.json modules: %s\n", e.what()); }
+	if (pj) {   // each model's manifest entry (name, tags...), model by model: Plugin::modulesFromJson deletes models when
+		// the manifest and the code disagree and can leave a dangling pointer behind (first action test, Nov 29 2026)
+		json_t* mods = json_object_get(pj, "modules");
+		for (plugin::Model* model : p->models) {
+			json_t* entry = NULL;
+			size_t k; json_t* mj;
+			json_array_foreach(mods, k, mj) {
+				json_t* sj = json_object_get(mj, "slug");
+				if (sj && json_string_value(sj) && model->slug == json_string_value(sj)) entry = mj;
+			}
+			if (!entry) { fprintf(stderr, "WARN: module %s is not in plugin.json (Rack would not show it)\n", model->slug.c_str()); continue; }
+			try { model->fromJson(entry); }
+			catch (std::exception& e) { fprintf(stderr, "WARN: plugin.json entry %s: %s\n", model->slug.c_str(), e.what()); }
+		}
 		json_decref(pj);
 	}
 	plugin::plugins.push_back(p);   // Rack's load (moduleFromJson) finds a module by plugin + model slug in this list

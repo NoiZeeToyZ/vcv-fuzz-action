@@ -63,12 +63,12 @@ write_summary() {
 		return
 	fi
 	echo "| Module | Headless | UI |"; echo "|---|---|---|"
-	awk '/^(PASS|FAIL) /{ print $2 "\t" $1 }' "$L/headless.out" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9_\t\n-' > "$L/h.tsv"
-	awk '/^(PASS|FAIL) /{ print $2 "\t" $1 }' "$L/ui.out" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9_\t\n-' > "$L/u.tsv"
-	while IFS=$'\t' read -r m h; do
-		u=$(awk -F'\t' -v m="$m" '$1==m{print $2}' "$L/u.tsv" | head -1)
-		why=$(grep -m1 "^FAIL $m " "$L/headless.out" 2>/dev/null | sed -n 's/^FAIL [^ ]* (\([^)]*\)).*/\1/p' | LC_ALL=C tr -cd 'A-Za-z0-9 /+-')
-		uwhy=$(grep -m1 "^FAIL $m " "$L/ui.out" 2>/dev/null | sed -n 's/^FAIL [^ ]* (\([^)]*\)).*/\1/p' | LC_ALL=C tr -cd 'A-Za-z0-9 /+-')
+	# slug <tab> PASS|FAIL <tab> reason, from the same line, then filtered to safe characters
+	tsv() { awk '/^(PASS|FAIL) /{ w=""; if (match($0, /\([^)]*\)/)) w=substr($0, RSTART+1, RLENGTH-2); print $2 "\t" $1 "\t" w }' "$1" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9_ /+\t\n-'; }
+	tsv "$L/headless.out" > "$L/h.tsv"; tsv "$L/ui.out" > "$L/u.tsv"
+	while IFS=$'\t' read -r m h why; do
+		u=$(awk -F'\t' -v m="$m" '$1==m{print $2; exit}' "$L/u.tsv")
+		uwhy=$(awk -F'\t' -v m="$m" '$1==m{print $3; exit}' "$L/u.tsv")
 		hc=$( [ "$h" = PASS ] && echo "✅" || echo "❌ $why" )
 		if [ "$UI" != true ]; then uc="–"; elif [ -z "$u" ]; then uc="(not run)"; elif [ "$u" = PASS ]; then uc="✅"; else uc="❌ $uwhy"; fi
 		echo "| \`$m\` | $hc | $uc |"
