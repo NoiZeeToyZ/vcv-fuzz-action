@@ -1,0 +1,438 @@
+// vcv-fuzz-action: VCV Rack 2 module fuzzer harness. Copyright (C) 2026 Nicholas Kollmann (NoiZee ToyZ).
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later
+// version. It links VCV Rack's libRack.so (GPL-3.0-or-later). See LICENSE.
+//
+// Every module of a plugin, built with AddressSanitizer + UBSan, gets thousands of random actions with no audio device.
+// Each module runs in its own child process (with a time limit), so one crash or hang does not stop the rest.
+//
+//   fuzz <plugin folder (plugin.so + plugin.json + res/)> [samples per module = 200000] [seed = random] [only slug]
+//
+// Per module:
+//   phase 1 (first 40 %): clean inputs (finite +-12 V, 0, -0, tiny values, gates / clocks); any NaN / Inf on an output
+//            here is a FAIL ("NaN out with clean inputs": a silent bug ASan can't see)
+//   phase 2: hostile inputs too (NaN, +-Inf, +-1e9)
+//   actions every 32-544 samples: knobs / switches (random, and 20 % exact min / max / default), 0-16 channels on inputs
+//   (with onPortChange like a real cable), sample-rate jumps up AND down 11.025k .. 768k, reset, randomize, bypass on /
+//   off, save -> load, load of an empty "data" object (an old / foreign patch).
+// The seed is printed: `fuzz <folder> <samples> <seed> <slug>` replays one module exactly; a crash also prints the last
+// 40 actions. Output: "PASS <slug>" / "FAIL <slug> (...)" per module, a summary, exit 1 on any FAIL.
+// UI mode (FUZZ_UI=1, needs an X display: xvfb-run, and FUZZ_RACK_SYSTEM = a Rack install's folder with res/): each
+// module's panel with NO module first (the module browser preview), then its real panel (ModuleWidget) in Rack's own
+// window and scene, drawn every 256 samples, with mouse / keyboard sent through Rack's event system: hovers, knob drags,
+// scrolls, double-clicks, keys, right-click menus and clicks on their items, then Rack's teardown. File / message
+// dialogs are stubbed out below so nothing waits for a person. If a menu deletes the module (Rack's own "Delete"), its
+// run ends there as a PASS.
+// Built and run by run.sh (the GitHub Action); history: NoiZee ToyZ SynTHBloK tools/fuzz (Nov 2026).
+#include <rack.hpp>
+#include <patch.hpp>   // patch::Manager (rack.hpp only declares it)
+#include <history.hpp>
+#include <osdialog.h>
+#include <dlfcn.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+#if defined(__has_include)
+#if __has_include(<sanitizer/common_interface_defs.h>)
+#include <sanitizer/common_interface_defs.h>
+#define NZ_HAVE_SAN 1
+#endif
+#endif
+
+using namespace rack;
+
+// UI mode: no dialog may wait for a person. Defined in the executable (linked -rdynamic), so plugin calls bind here.
+extern "C" {
+int osdialog_message(osdialog_message_level, osdialog_message_buttons, const char*) { return 0; }
+char* osdialog_prompt(osdialog_message_level, const char*, const char*) { return NULL; }
+char* osdialog_file(osdialog_file_action, const char*, const char*, osdialog_filters*) { return NULL; }
+int osdialog_color_picker(osdialog_color*, int) { return 0; }
+}
+static bool gUi = false;
+
+static const float RATES[] = {11025.f, 22050.f, 44100.f, 48000.f, 88200.f, 96000.f, 192000.f, 384000.f, 768000.f};
+static const int NRATES = sizeof(RATES) / sizeof(RATES[0]);
+
+// the last actions, printed if the module dies (signal / sanitizer)
+static char gLast[40][120];
+static int gLastN = 0;
+static const char* gSlug = "?";
+static void note(const char* fmt, ...) {
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(gLast[gLastN % 40], sizeof(gLast[0]), fmt, ap);
+	va_end(ap);
+	gLastN++;
+}
+static void dumpLast() {
+	fprintf(stderr, "---- %s: last actions (oldest first) ----\n", gSlug);
+	int start = gLastN > 40 ? gLastN - 40 : 0;
+	for (int i = start; i < gLastN; i++) fprintf(stderr, "  %s\n", gLast[i % 40]);
+	fflush(stderr);
+}
+static void onDeath(int sig) {
+	if (sig == SIGALRM) fprintf(stderr, "TIMEOUT (a hang, e.g. a while loop that never ends)\n");
+	dumpLast();
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+struct Fuzz {
+	std::mt19937_64 rng;
+	bool hostile = false;
+	explicit Fuzz(uint64_t seed) : rng(seed) {}
+	double uni() { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); }
+	int pick(int n) { return n <= 0 ? 0 : (int) (rng() % (uint64_t) n); }
+	float volt() {
+		double r = uni();
+		if (hostile) {
+			if (r < 0.004) return NAN;
+			if (r < 0.008) return (uni() < 0.5 ? 1.f : -1.f) * INFINITY;
+			if (r < 0.012) return (uni() < 0.5 ? 1e9f : -1e9f);
+		}
+		if (r < 0.03) return 0.f;
+		if (r < 0.04) return -0.f;
+		if (r < 0.05) return 1e-40f;   // subnormal
+		if (r < 0.10) return (uni() < 0.5 ? 10.f : -10.f);
+		return (float) (uni() * 24.0 - 12.0);
+	}
+};
+
+// one input's behaviour until the next action: still, noise, or a gate / clock pulse train
+struct InputPlan { int ch = 0; int mode = 0; float level = 0.f; int period = 1000; };
+
+struct UiFuzz {
+	app::ModuleWidget* mw = NULL;
+	int64_t id = -1;
+	math::Vec mouse;
+	int dragLeft = 0, menuClicks = 0;
+	math::Vec point(Fuzz& f) {   // a random point on the panel, in scene (root) coordinates
+		math::Vec local(f.uni() * mw->box.size.x, f.uni() * mw->box.size.y);
+		return mw->getRelativeOffset(local, APP->scene);
+	}
+	ui::Menu* menu() {   // the newest open menu, if any
+		ui::Menu* found = NULL;
+		for (widget::Widget* c : APP->scene->children)
+			if (ui::MenuOverlay* o = dynamic_cast<ui::MenuOverlay*>(c))
+				for (widget::Widget* mc : o->children)
+					if (ui::Menu* mn = dynamic_cast<ui::Menu*>(mc)) found = mn;
+		return found;
+	}
+	void closeMenus() {   // remove every open menu overlay from the scene now (not requestDelete: that waits a frame)
+		std::vector<widget::Widget*> open;
+		for (widget::Widget* c : APP->scene->children)
+			if (dynamic_cast<ui::MenuOverlay*>(c)) open.push_back(c);
+		for (widget::Widget* c : open) { APP->scene->removeChild(c); delete c; }
+		if (!open.empty()) note("UI closed %d open menu(s) before teardown", (int) open.size());
+		menuClicks = 0;
+		if (dragLeft > 0) { APP->event->handleButton(mouse, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0); dragLeft = 0; }   // end a knob drag too
+	}
+	void click(math::Vec p, int button) {
+		APP->event->handleHover(p, p.minus(mouse)); mouse = p;
+		APP->event->handleButton(p, button, GLFW_PRESS, 0);
+		APP->event->handleButton(p, button, GLFW_RELEASE, 0);
+	}
+	// one random action; false = the module was deleted (by a menu), stop its UI run
+	bool act(Fuzz& f, int64_t frame) {
+		if (dragLeft > 0) {
+			math::Vec d((float) (f.uni() * 40 - 20), (float) (f.uni() * 40 - 20));
+			APP->event->handleHover(mouse.plus(d), d); mouse = mouse.plus(d);
+			if (--dragLeft == 0) APP->event->handleButton(mouse, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+			return true;
+		}
+		if (menuClicks > 0) {
+			menuClicks--;
+			ui::Menu* mn = menu();
+			if (!mn) { menuClicks = 0; return true; }
+			math::Vec p = mn->getRelativeOffset(math::Vec(f.uni() * mn->box.size.x, f.uni() * mn->box.size.y), APP->scene);
+			note("frame %lld UI menu click at %.0f,%.0f", (long long) frame, p.x, p.y);
+			click(p, GLFW_MOUSE_BUTTON_LEFT);
+			return APP->scene->rack->getModule(id) != NULL;
+		}
+		math::Vec p = point(f);
+		int r = f.pick(100);
+		if (r < 30) { APP->event->handleHover(p, p.minus(mouse)); mouse = p; }
+		else if (r < 50) {
+			note("frame %lld UI drag from %.0f,%.0f", (long long) frame, p.x, p.y);
+			APP->event->handleHover(p, p.minus(mouse)); mouse = p;
+			APP->event->handleButton(p, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
+			dragLeft = 1 + f.pick(8);
+		}
+		else if (r < 60) {
+			note("frame %lld UI right-click at %.0f,%.0f", (long long) frame, p.x, p.y);
+			click(p, GLFW_MOUSE_BUTTON_RIGHT);
+			menuClicks = 1 + f.pick(3);
+		}
+		else if (r < 70) {
+			APP->event->handleHover(p, p.minus(mouse)); mouse = p;
+			APP->event->handleScroll(p, math::Vec(0.f, (float) (f.pick(11) - 5)));
+		}
+		else if (r < 78) { note("frame %lld UI double-click at %.0f,%.0f", (long long) frame, p.x, p.y); click(p, GLFW_MOUSE_BUTTON_LEFT); click(p, GLFW_MOUSE_BUTTON_LEFT); }
+		else if (r < 88) {   // plain keys only: no Delete / Backspace / Ctrl shortcuts (those are Rack's, not the module's)
+			static const int keys[] = {GLFW_KEY_A, GLFW_KEY_C, GLFW_KEY_E, GLFW_KEY_R, GLFW_KEY_S, GLFW_KEY_1, GLFW_KEY_5, GLFW_KEY_SPACE,
+			                           GLFW_KEY_ENTER, GLFW_KEY_UP, GLFW_KEY_DOWN, GLFW_KEY_LEFT, GLFW_KEY_RIGHT, GLFW_KEY_TAB};
+			int k = keys[f.pick((int) (sizeof(keys) / sizeof(keys[0])))];
+			APP->event->handleHover(p, p.minus(mouse)); mouse = p;
+			APP->event->handleKey(p, k, 0, GLFW_PRESS, 0);
+			APP->event->handleKey(p, k, 0, GLFW_RELEASE, 0);
+		}
+		else { APP->event->handleKey(mouse, GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0); APP->event->handleKey(mouse, GLFW_KEY_ESCAPE, 0, GLFW_RELEASE, 0); }
+		return APP->scene->rack->getModule(id) != NULL;
+	}
+};
+
+static void uiSetup() {   // as Rack's standalone does (window::init / Scene / Window are Rack internals: clang allows them)
+	ui::init();
+	window::init();
+	APP->history = new history::State;
+	APP->event = new widget::EventState;
+	APP->scene = new app::Scene;
+	APP->event->rootWidget = APP->scene;
+	APP->window = new window::Window;
+	settings::frameRateLimit = 0.f;   // no frame pacing / vsync: frames as fast as the CPU draws them (Copilot)
+	settings::allowCursorLock = false;   // knob drags would lock / warp the cursor (Gemini)
+	settings::autosaveInterval = 0.f;
+	glfwMakeContextCurrent(APP->window->win);
+	glfwSwapInterval(0);
+}
+
+static int fuzzOne(plugin::Model* model, int64_t samples, uint64_t seed) {
+	gSlug = model->slug.c_str();
+	Fuzz f(seed);
+	float sr = RATES[f.pick(NRATES)];   // some runs start at 768k and drop later (buffers sized high, then shrunk)
+	engine::Module* m = model->createModule();
+	note("create at %.0f Hz", sr);
+	APP->engine->addModule(m);   // onAdd + onSampleRateChange (engine rate)
+	{
+		engine::Module::SampleRateChangeEvent e;
+		e.sampleRate = sr;
+		e.sampleTime = 1.f / sr;
+		m->onSampleRateChange(e);
+	}
+	UiFuzz ui;
+	if (gUi) {
+		// the module browser's preview: the panel with NO module behind it (widgets must check module != NULL) (Gemini)
+		note("UI browser preview (no module)");
+		// on the scene, not in the rack: the rack expects every panel in it to have a module (RackWidget::updateExpanders
+		// crashed on run #14); Rack's browser draws previews outside the rack too
+		app::ModuleWidget* prev = model->createModuleWidget(NULL);
+		APP->scene->addChild(prev);
+		for (int k = 0; k < 3; k++) APP->window->step();
+		APP->scene->removeChild(prev);
+		delete prev;
+		ui.mw = model->createModuleWidget(m);
+		APP->scene->rack->addModule(ui.mw);
+		ui.id = m->id;
+		APP->window->step();   // scene size first, then bring the module into view (not under the menu bar)
+		APP->scene->rackScroll->zoomToModules();
+		APP->window->step();
+		note("UI panel %.0f x %.0f px", ui.mw->box.size.x, ui.mw->box.size.y);
+	}
+	std::vector<InputPlan> plan(m->inputs.size());
+	int64_t nextAction = 0, cleanEnd = samples * 4 / 10;
+	for (int64_t frame = 0; frame < samples; frame++) {
+		f.hostile = frame >= cleanEnd;
+		if (frame >= nextAction) {
+			nextAction = frame + 32 + f.pick(512);
+			int what = f.pick(100);
+			if (what < 38 && !m->params.empty()) {   // knobs / switches
+				int n = 1 + f.pick(4);
+				for (int k = 0; k < n; k++) {
+					int i = f.pick((int) m->params.size());
+					engine::ParamQuantity* pq = m->getParamQuantity(i);
+					float lo = pq ? pq->minValue : 0.f, hi = pq ? pq->maxValue : 1.f, def = pq ? pq->defaultValue : 0.f;
+					float v = (float) (lo + (hi - lo) * f.uni());
+					if (pq && pq->snapEnabled) v = std::round(v);
+					int e = f.pick(10);
+					if (e == 0) v = lo;
+					else if (e == 1) v = hi;
+					else if (e == 2 && f.pick(2)) v = def;
+					m->params[i].setValue(v);
+					note("frame %lld param %d = %g", (long long) frame, i, v);
+				}
+			}
+			else if (what < 72 && !m->inputs.empty()) {   // cables
+				int i = f.pick((int) m->inputs.size());
+				InputPlan& p = plan[i];
+				int r = f.pick(12), was = p.ch;
+				p.ch = r < 2 ? 0 : (r < 4 ? 16 : (r == 4 ? 9 : (r == 5 ? 1 : f.pick(17))));
+				p.mode = f.pick(3);
+				p.level = f.volt();
+				p.period = 1 + f.pick(4000);
+				m->inputs[i].setChannels(p.ch);
+				if ((was == 0) != (p.ch == 0)) {
+					engine::Module::PortChangeEvent e;
+					e.connecting = p.ch > 0;
+					e.type = engine::Port::INPUT;
+					e.portId = i;
+					m->onPortChange(e);
+				}
+				note("frame %lld input %d: %d ch, mode %d, level %g, period %d", (long long) frame, i, p.ch, p.mode, p.level, p.period);
+			}
+			else if (what < 84) {   // sample rate jump, up or down
+				sr = RATES[f.pick(NRATES)];
+				engine::Module::SampleRateChangeEvent e;
+				e.sampleRate = sr;
+				e.sampleTime = 1.f / sr;
+				note("frame %lld sample rate %.0f", (long long) frame, sr);
+				m->onSampleRateChange(e);
+			}
+			else if (what < 88) { note("frame %lld reset", (long long) frame); APP->engine->resetModule(m); }
+			else if (what < 92) { note("frame %lld randomize", (long long) frame); APP->engine->randomizeModule(m); }
+			else if (what < 95) {
+				bool b = !m->isBypassed();
+				note("frame %lld bypass %d", (long long) frame, (int) b);
+				APP->engine->bypassModule(m, b);
+			}
+			else if (what < 99) {   // save + load (what Rack does on save, undo, duplicate)
+				note("frame %lld save + load", (long long) frame);
+				APP->engine->prepareSaveModule(m);
+				json_t* j = APP->engine->moduleToJson(m);
+				APP->engine->moduleFromJson(m, j);
+				json_decref(j);
+			}
+			else {   // load with an empty "data" object (an old or foreign patch)
+				note("frame %lld load with empty data", (long long) frame);
+				json_t* j = APP->engine->moduleToJson(m);
+				json_object_set_new(j, "data", json_object());
+				APP->engine->moduleFromJson(m, j);
+				json_decref(j);
+			}
+		}
+		for (size_t i = 0; i < plan.size(); i++) {
+			InputPlan& p = plan[i];
+			for (int c = 0; c < p.ch; c++) {
+				float v = p.level;
+				if (p.mode == 1) v = f.volt();
+				else if (p.mode == 2) v = ((frame / p.period) & 1) ? 10.f : 0.f;   // gate / clock (period 1 = Nyquist square)
+				m->inputs[i].setVoltage(v, c);
+			}
+		}
+		engine::Module::ProcessArgs a;
+		a.sampleRate = sr;
+		a.sampleTime = 1.f / sr;
+		a.frame = frame;
+		if (m->isBypassed()) m->processBypass(a);
+		else m->process(a);
+		if (gUi && (frame & 255) == 255) {
+			if (!ui.act(f, frame)) { note("frame %lld UI: the module was deleted by a menu item", (long long) frame); return 0; }
+			APP->window->step();
+		}
+		if (!f.hostile) {
+			for (size_t o = 0; o < m->outputs.size(); o++) {
+				int ch = m->outputs[o].getChannels();
+				if (ch < 0 || ch > 16) { dumpLast(); fprintf(stderr, "output %d has %d channels\n", (int) o, ch); return 4; }
+				for (int c = 0; c < ch; c++)
+					if (!std::isfinite(m->outputs[o].getVoltage(c))) {
+						dumpLast();
+						fprintf(stderr, "NaN/Inf on output %d channel %d at frame %lld with clean inputs\n", (int) o, c, (long long) frame);
+						return 3;
+					}
+			}
+		}
+	}
+	if (gUi) {   // teardown like Rack's (catches destructor / use-after-free bugs): the widget deletes its module
+		// close any open context menu first: in Rack a click outside a menu closes it before a module can go away; left
+		// open, its items (ParamLabel::step etc.) read the deleted module = a harness artefact (Nick, Nov 29 2026)
+		ui.closeMenus();
+		APP->window->step();
+		note("UI teardown");
+		APP->scene->rack->removeModule(ui.mw);
+		delete ui.mw;
+		APP->window->step();
+		return 0;
+	}
+	APP->engine->removeModule(m);
+	delete m;
+	return 0;
+}
+
+int main(int argc, char** argv) {
+	if (argc < 2) { fprintf(stderr, "usage: fuzz <plugin folder> [samples] [seed] [slug]\n"); return 2; }
+	std::string dir = argv[1];
+	int64_t samples = argc > 2 ? std::atoll(argv[2]) : 200000;
+	uint64_t seed = argc > 3 && std::atoll(argv[3]) ? (uint64_t) std::strtoull(argv[3], NULL, 10) : (uint64_t) std::random_device{}();
+	std::string only = argc > 4 ? argv[4] : "";
+	int timeoutSec = getenv("FUZZ_TIMEOUT") ? atoi(getenv("FUZZ_TIMEOUT")) : 600;
+	gUi = getenv("FUZZ_UI") && atoi(getenv("FUZZ_UI"));
+	if (getenv("FUZZ_RACK_SYSTEM")) asset::systemDir = getenv("FUZZ_RACK_SYSTEM");   // Rack's res/ (fonts, ComponentLibrary)
+
+	random::init();
+	settings::headless = true;
+	char tmpl[] = "/tmp/nzfuzzXXXXXX";
+	const char* user = mkdtemp(tmpl);
+	asset::userDir = user ? user : "/tmp";   // modules that write user files (presets, memories) write here
+	contextSet(new Context);
+	APP->engine = new engine::Engine;   // APP->scene / APP->window stay null, as in `Rack -h`
+	APP->patch = new patch::Manager;    // as in `Rack -h` too: getPatchStorageDirectory() (MTX-FX, LOOP) needs it
+
+	plugin::Plugin* p = new plugin::Plugin;
+	p->path = dir;
+	// as Rack's plugin loader does: manifest, init(), then the manifest's module entries (names, tags; modules missing
+	// from plugin.json are dropped, as in Rack). A manifest problem is a warning here, not a stop.
+	json_t* pj = json_load_file((dir + "/plugin.json").c_str(), 0, NULL);
+	if (!pj) fprintf(stderr, "WARN: could not read %s/plugin.json\n", dir.c_str());
+	if (pj) {
+		if (json_t* s = json_object_get(pj, "slug")) if (json_string_value(s)) p->slug = json_string_value(s);
+		try { p->fromJson(pj); }
+		catch (std::exception& e) { fprintf(stderr, "WARN: plugin.json: %s\n", e.what()); }
+	}
+	void* h = dlopen((dir + "/plugin.so").c_str(), RTLD_NOW | RTLD_LOCAL);   // never dlclose'd (keeps ASan stacks readable)
+	if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 2; }
+	auto init = (void (*)(plugin::Plugin*)) dlsym(h, "init");
+	if (!init) { fprintf(stderr, "no init() in plugin.so\n"); return 2; }
+	init(p);
+	if (pj) {
+		try { p->modulesFromJson(pj); }
+		catch (std::exception& e) { fprintf(stderr, "WARN: plugin.json modules: %s\n", e.what()); }
+		json_decref(pj);
+	}
+	plugin::plugins.push_back(p);   // Rack's load (moduleFromJson) finds a module by plugin + model slug in this list
+	printf("== %s%s: %d modules, %lld samples each, seed %llu\n", p->slug.c_str(), gUi ? " (UI)" : "", (int) p->models.size(), (long long) samples, (unsigned long long) seed);
+	fflush(stdout);
+
+	int pass = 0, fail = 0;
+	for (plugin::Model* model : p->models) {
+		if (!only.empty() && model->slug != only) continue;
+		uint64_t s = seed ^ std::hash<std::string>{}(model->slug);
+		pid_t pid = fork();
+		if (pid == 0) {
+			signal(SIGALRM, onDeath);   // only the time limit: ASan handles SEGV / BUS / FPE / ABRT itself (and prints where)
+#ifdef NZ_HAVE_SAN
+			__sanitizer_set_death_callback(dumpLast);
+#endif
+			alarm(timeoutSec);
+			if (gUi) uiSetup();   // one window per child (an X connection must not be shared across fork)
+			int rc = 0;
+			try { rc = fuzzOne(model, samples, s); }
+			catch (std::exception& e) { dumpLast(); fprintf(stderr, "C++ exception: %s\n", e.what()); rc = 5; }
+			_exit(rc);
+		}
+		int st = 0;
+		waitpid(pid, &st, 0);
+		if (WIFEXITED(st) && WEXITSTATUS(st) == 0) { printf("PASS %s\n", model->slug.c_str()); pass++; }
+		else {
+			const char* why = "crash";
+			if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) why = "timeout";
+			else if (WIFEXITED(st) && WEXITSTATUS(st) == 3) why = "NaN out with clean inputs";
+			else if (WIFEXITED(st) && WEXITSTATUS(st) == 4) why = "bad output channel count";
+			else if (WIFEXITED(st) && WEXITSTATUS(st) == 5) why = "C++ exception";
+			else if (WIFEXITED(st)) why = "sanitizer report";
+			printf("FAIL %s (%s) replay: fuzz %s %lld %llu %s\n", model->slug.c_str(), why,
+			       dir.c_str(), (long long) samples, (unsigned long long) seed, model->slug.c_str());
+			fail++;
+		}
+		fflush(stdout);
+	}
+	printf("== %s: %d passed, %d failed (seed %llu)\n", p->slug.c_str(), pass, fail, (unsigned long long) seed);
+	return fail ? 1 : 0;
+}

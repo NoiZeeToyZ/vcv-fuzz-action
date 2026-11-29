@@ -1,0 +1,98 @@
+# VCV Rack Module Fuzzer (GitHub Action)
+
+Fuzz **every module** of your VCV Rack 2 plugin on every push: the plugin is built with **clang + AddressSanitizer +
+UBSan**, then each module gets thousands of random actions in its own process: knob moves (including exact
+min / max / default), 0–16 channel inputs, NaN / Inf / huge voltages, sample-rate jumps from 11 kHz to 768 kHz and back,
+reset / randomize / bypass, save + load, and (optional) its **panel UI** in Rack's real window under Xvfb: the module
+browser preview with no module, knob drags, scrolls, keys, right-click menus and their items, and teardown.
+
+A crash, memory error, undefined behaviour, hang, or a NaN on an output while the inputs are clean fails the job. The
+job summary shows a table per module and the crash details; the seed is printed, so any failure replays exactly.
+
+## Usage
+
+```yaml
+# .github/workflows/fuzz.yml
+name: Fuzz
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: NoiZeeToyZ/vcv-fuzz-action@v1
+```
+
+That's it for a plugin whose `Makefile` + `plugin.json` sit at the repo root and build with the Rack SDK's `plugin.mk`.
+Using git submodules? Add `with: { submodules: recursive }` to the checkout step.
+
+### Badge
+
+```markdown
+[![Fuzz](https://github.com/OWNER/REPO/actions/workflows/fuzz.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/fuzz.yml)
+```
+
+### Inputs
+
+| Input | Default | What it does |
+|---|---|---|
+| `plugin-path` | `.` | Folder with the plugin `Makefile` and `plugin.json` (inside the workspace) |
+| `rack-sdk-version` | `2.6.4` | Rack SDK (Linux x64) to build and fuzz against |
+| `samples` | `100000` | Audio samples per module per pass (more = deeper and slower) |
+| `seed` | random | Fixed seed; use the one from a failed run to replay it |
+| `ui` | `true` | Also fuzz each module's panel, menus and browser preview |
+| `timeout` | `600` | Seconds per module per pass before it counts as a hang |
+| `ubsan-suppressions` | – | Your own UBSan suppressions file for vendored third-party code |
+| `upload-logs` | `true` | Upload full logs as the `vcv-fuzz-logs` artifact |
+| `artifact-name` | `vcv-fuzz-logs` | Artifact name (make it unique per matrix job) |
+
+Outputs: `result` (`pass` / `fail` / `error`), `passed`, `failed`, `seed`.
+
+A weekly deeper run with a new seed:
+
+```yaml
+on:
+  schedule: [{ cron: '23 9 * * 1' }]
+# ...
+      - uses: NoiZeeToyZ/vcv-fuzz-action@v1
+        with: { samples: 400000 }
+```
+
+### Replaying a failure locally (Linux)
+
+The summary prints the seed. Re-run the action with `seed: <that number>` and the same `samples`, or locally with the
+harness from this repo: `fuzz <plugin dir> <samples> <seed> <module slug>` (add `FUZZ_UI=1` under `xvfb-run` for the
+UI pass). The last 40 actions before a crash are in the log.
+
+## Requirements and limits
+
+- **Linux x64 runners only** (`ubuntu-24.04` or `ubuntu-22.04`). macOS / Windows jobs stop with a clear error; the
+  sanitizer build of your Linux plugin finds the same memory bugs that crash it on every platform.
+- The plugin must build with clang on Linux using the Rack SDK's `plugin.mk` (most do). The action passes the sanitizer
+  flags through Rack's `EXTRA_FLAGS` / `EXTRA_LDFLAGS` and drops `-static-libstdc++` / `-static-libgcc` from its own SDK
+  copy (one shared sanitizer runtime).
+- Rack's audio / MIDI drivers are not exercised, and the audio thread and UI run on one thread, so true data races
+  between them are not found.
+
+## Security
+
+This action **builds and runs the code in the checked-out repository** (your `Makefile` and your compiled plugin).
+Child processes and sanitizers contain crashes, not attacks: treat that code as untrusted.
+
+- It needs **no secrets**. Use `permissions: contents: read` and never pass secrets or a write token to the job.
+- Pull requests from forks: use the `pull_request` event. **Never** run it in a `pull_request_target` workflow that
+  checks out the pull request's code.
+- Use GitHub-hosted (throw-away) runners. Do not run untrusted pull requests on a persistent self-hosted runner.
+- Downloads from vcvrack.com are checked against pinned SHA-256 sums (Rack 2.6.4); the action's own dependency
+  (`actions/upload-artifact`) is pinned to a commit SHA.
+- For the strongest pinning, use this action by full commit SHA instead of `@v1`.
+
+## Licence
+
+GPL-3.0-or-later (see `LICENSE`), because the harness links VCV Rack's `libRack.so`, which is GPL-3.0-or-later.
+Using the action in CI places **no licence obligation on your plugin**: the action runs as a separate tool on the CI
+machine and nothing from it is built into or shipped with your plugin. (Your plugin's own licence situation with VCV
+Rack is unchanged.) Not legal advice.
+
+Made by [NoiZee ToyZ](https://github.com/NoiZeeToyZ). Found a module the fuzzer handles wrongly? Open an issue.

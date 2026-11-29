@@ -1,0 +1,96 @@
+# vcv-fuzz-action (NoiZee ToyZ). SPDX-License-Identifier: GPL-3.0-or-later
+name: 'VCV Rack Module Fuzzer'
+description: 'Fuzz every module of a VCV Rack 2 plugin with ASan + UBSan: knobs, poly + NaN inputs, sample rates, save/load, panel UI.'
+author: 'NoiZee ToyZ (Nicholas Kollmann)'
+branding:
+  icon: 'zap'
+  color: 'orange'
+
+inputs:
+  plugin-path:
+    description: 'Folder (inside the workspace) with the plugin Makefile and plugin.json.'
+    required: false
+    default: '.'
+  rack-sdk-version:
+    description: 'VCV Rack SDK version to build and fuzz against (Linux x64 SDK from vcvrack.com).'
+    required: false
+    default: '2.6.4'
+  samples:
+    description: 'Audio samples per module per pass (more = deeper, slower).'
+    required: false
+    default: '100000'
+  seed:
+    description: 'Random seed. Empty = new random seed each run (printed in the summary; reuse it to replay a failure).'
+    required: false
+    default: ''
+  ui:
+    description: 'Also fuzz each module panel (ModuleWidget, menus, browser preview) in Rack under Xvfb: true or false.'
+    required: false
+    default: 'true'
+  timeout:
+    description: 'Time limit per module per pass, in seconds (a hang fails as timeout).'
+    required: false
+    default: '600'
+  ubsan-suppressions:
+    description: 'Optional UBSan suppressions file (inside the workspace) for vendored third-party code.'
+    required: false
+    default: ''
+  upload-logs:
+    description: 'Upload the full logs as a workflow artifact: true or false.'
+    required: false
+    default: 'true'
+  artifact-name:
+    description: 'Name of the logs artifact (set a unique one per matrix job).'
+    required: false
+    default: 'vcv-fuzz-logs'
+
+outputs:
+  result:
+    description: 'pass, fail (a module failed) or error (the fuzzer could not run).'
+    value: ${{ steps.fuzz.outputs.result }}
+  passed:
+    description: 'Number of modules that passed every pass.'
+    value: ${{ steps.fuzz.outputs.passed }}
+  failed:
+    description: 'Number of modules with at least one failure.'
+    value: ${{ steps.fuzz.outputs.failed }}
+  seed:
+    description: 'The seed used (replay with seed: <this>).'
+    value: ${{ steps.fuzz.outputs.seed }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: fuzz
+      name: Fuzz VCV Rack plugin
+      shell: bash
+      env:
+        FZ_PLUGIN_PATH: ${{ inputs.plugin-path }}
+        FZ_SDK_VERSION: ${{ inputs.rack-sdk-version }}
+        FZ_SAMPLES: ${{ inputs.samples }}
+        FZ_SEED: ${{ inputs.seed }}
+        FZ_UI: ${{ inputs.ui }}
+        FZ_TIMEOUT: ${{ inputs.timeout }}
+        FZ_UBSAN_SUPP: ${{ inputs.ubsan-suppressions }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh"
+    - name: Upload fuzz logs
+      if: ${{ always() && inputs.upload-logs == 'true' && steps.fuzz.outputs.logs != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.fuzz.outputs.logs }}
+        retention-days: 14
+        if-no-files-found: ignore
+    - name: Fuzz result
+      if: ${{ always() }}
+      shell: bash
+      env:
+        FZ_RESULT: ${{ steps.fuzz.outputs.result }}
+        FZ_FAILED: ${{ steps.fuzz.outputs.failed }}
+        FZ_SEED_OUT: ${{ steps.fuzz.outputs.seed }}
+      run: |
+        case "$FZ_RESULT" in
+          pass) echo "All modules passed." ;;
+          fail) echo "::error title=vcv-fuzz::$FZ_FAILED module(s) failed (seed $FZ_SEED_OUT). Details in the job summary."; exit 1 ;;
+          *) echo "::error title=vcv-fuzz::the fuzzer could not run. Details in the job summary."; exit 1 ;;
+        esac

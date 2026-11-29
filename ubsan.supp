@@ -1,0 +1,15 @@
+# UBSan suppressions shipped with vcv-fuzz-action: third-party code plugins often vendor (QuickJS). Add your own with the ubsan-suppressions input.
+alignment:quickjs
+shift-base:quickjs
+shift-exponent:quickjs
+signed-integer-overflow:quickjs
+pointer-overflow:quickjs
+null:quickjs
+alignment:libregexp
+shift-base:libregexp
+signed-integer-overflow:libregexp
+alignment:libunicode
+shift-base:libunicode
+signed-integer-overflow:dtoa
+shift-base:dtoa
+alignment:dtoa
