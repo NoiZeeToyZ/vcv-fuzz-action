@@ -107,7 +107,7 @@ if command -v apt-get > /dev/null; then
 		dpkg -s libjack-jackd2-dev libpulse-dev libasound2-dev clang > /dev/null 2>&1 && break
 		echo "apt-get try $t failed, retrying" >> "$L/apt.log"; sleep $((t * 10))
 	done
-	dpkg -s libjack-jackd2-dev libpulse-dev libasound2-dev > /dev/null 2>&1 || { tail -40 "$L/apt.log" > "$L/build.log"; die "apt-get could not install the JACK / PulseAudio / ALSA dev packages (Ubuntu mirror trouble?): re-run the job"; }
+	dpkg -s libjack-jackd2-dev libpulse-dev libasound2-dev > /dev/null 2>&1 || echo "::warning::apt-get could not install every audio dev package (Ubuntu mirror trouble?); building the harness without the missing ones"
 fi
 # high kernel ASLR entropy can crash sanitizer runtimes at start-up on newer images (Gemini, Nov 2026): harmless if refused
 $SUDO sysctl -qw vm.mmap_rnd_bits=28 > /dev/null 2>&1 || true
@@ -142,12 +142,18 @@ SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
 [ "$HOSTILE" = true ] || SAN="$SAN -fno-sanitize=shift-base,signed-integer-overflow,float-cast-overflow"
 
 # ---- harness ----
+# libRack.so leaves JACK / PulseAudio / ALSA to the app: link the ones this machine has (a mirror outage once took
+# libjack-jackd2-dev away, wide test Nov 29 2026); the harness never plays audio
+AUDIOLIBS=""
+for l in jack pulse-simple pulse asound; do
+	for d in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do [ -e "$d/lib$l.so" ] && { AUDIOLIBS="$AUDIOLIBS -l$l"; break; }; done
+done
 echo "::group::build fuzz harness ($(clang++ --version | head -1))"
 clang++ -std=c++11 -Wno-deprecated-declarations -Wno-unknown-warning-option -Wno-vla-cxx-extension $SAN -march=nehalem -I"$SDK/include" -I"$SDK/dep/include" "$A/fuzz.cpp" \
-	-L"$SDK" -Wl,-rpath,"$SDK" -rdynamic -lRack -Wl,--allow-shlib-undefined -ljack -lpulse-simple -lpulse -lasound -ldl -pthread \
+	-L"$SDK" -Wl,-rpath,"$SDK" -rdynamic -lRack -Wl,--allow-shlib-undefined $AUDIOLIBS -ldl -pthread \
 	-o "$L/fuzz" > "$L/harness.log" 2>&1
 tail -20 "$L/harness.log"; echo "::endgroup::"
-[ -x "$L/fuzz" ] || { cp "$L/harness.log" "$L/build.log"; die "the fuzz harness did not build against Rack SDK $SDKV"; }
+[ -x "$L/fuzz" ] || { { cat "$L/harness.log"; echo "---- apt.log (tail)"; tail -15 "$L/apt.log"; } > "$L/build.log"; die "the fuzz harness did not build against Rack SDK $SDKV (audio libs found:${AUDIOLIBS:- none})"; }
 
 # ---- the plugin, with sanitizers (the caller's own Makefile: their code, their runner) ----
 echo "::group::build $SLUG with clang + ASan + UBSan"
