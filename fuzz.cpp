@@ -576,7 +576,18 @@ static int fuzzPatch(plugin::Model* model, int64_t samples, uint64_t seed) {
 			else if (what < 84) { note("patch: randomize"); eng->randomizeModule(t); }
 			else if (what < 87) { bool b = !t->isBypassed(); note("patch: bypass %d", (int) b); eng->bypassModule(t, b); }
 			else if (what < 91) { float sr = RATES[f.pick(NRATES)] * (f.pick(4) ? 1.f : 8000.f / 11025.f); note("patch: sample rate %.0f", sr); eng->setSampleRate(sr); }
-			else if (what < 95) { int n = 1 + f.pick(4); note("patch: engine threads %d", n); settings::threadCount = n; }   // the engine relaunches its workers on the next block
+			else if (what < 95) {   // engine thread count: a short burst with 2-4 workers, then back to 1. The workers meet at a
+				// barrier every frame, so long multi-thread runs on a small CI machine (and under ASan) crawl (wide test, Nov 29)
+				int hw = (int) std::thread::hardware_concurrency();
+				int n = 2 + f.pick(3);
+				if (hw > 1 && n > hw) n = hw;
+				int len = 256 + f.pick(768);
+				note("patch: engine threads %d for %d frames", n, len);
+				settings::threadCount = n;   // the engine relaunches its workers on the next block
+				eng->stepBlock(len);
+				settings::threadCount = 1;
+				frame += len;
+			}
 			else if (soakLeft > 0) {   // soak: seconds of audio, clocks on the free inputs (one budget per module: ~2 s at 48 kHz)
 				float sr = eng->getSampleRate();
 				int64_t len = std::min<int64_t>((int64_t) (sr * (1 + f.pick(2))), soakLeft);
