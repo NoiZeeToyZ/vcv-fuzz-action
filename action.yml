@@ -28,7 +28,7 @@ inputs:
     required: false
     default: 'true'
   hostile-inputs:
-    description: 'Strict mode: NaN, Inf and +-1e9 V into inputs after the first 40 % of each run, and integer wrap / negative shift / NaN-to-int count as failures: true or false.'
+    description: 'Strict mode: NaN, Inf and +-1e9 V into inputs after the first 40 % of each run, and integer wrap / negative shift / NaN-to-int / harmless member calls through null pointers count as failures: true or false.'
     required: false
     default: 'false'
   patch:

@@ -148,7 +148,10 @@ SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
 # fixed-point wrap-around (signed-integer-overflow: Mutable Instruments' stmlib), shifts of negatives (shift-base, defined
 # since C++20), NaN / Inf -> int in fast pow / lookup code (float-cast-overflow: Befaco's OWL lib, VCV's VCO2). An index
 # that then really reads out of range, and every memory error, is still caught in the normal mode (wide test, Nov 29 2026).
-[ "$HOSTILE" = true ] || SAN="$SAN -fno-sanitize=shift-base,signed-integer-overflow,float-cast-overflow"
+# Also strict only: null (a member call / member access through a null pointer that never touches the object, e.g. a
+# non-virtual helper that only switches on its argument: JW-Modules' NoteKnob label, drawn every frame in real Rack
+# without harm). One that does read the object faults on address ~0 and ASan's SEGV handler still fails the module.
+[ "$HOSTILE" = true ] || SAN="$SAN -fno-sanitize=shift-base,signed-integer-overflow,float-cast-overflow,null"
 
 # ---- harness ----
 # libRack.so leaves JACK / PulseAudio / ALSA to the app: link the ones this machine has (a mirror outage once took
