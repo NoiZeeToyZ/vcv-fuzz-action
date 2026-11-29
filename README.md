@@ -56,6 +56,45 @@ Plugin in a subfolder? Add `with: { plugin-path: path/to/plugin }` to the fuzzer
 it) to the fuzzer step for one run: the same seed gives exactly the same actions.
 Full logs (build, sanitizer output, every pass) are in the **vcv-fuzz-logs** artifact at the bottom of the run page.
 
+## Normal mode vs strict mode
+
+**Normal mode** (the default) fails only on things that can hurt the people using your plugin: crashes, memory errors
+(out-of-range reads and writes, use-after-free, ...), bad bool / enum values, hangs, uncaught exceptions, and NaN or Inf
+coming out of a module while every input is a normal voltage. If normal mode is green, your users are safe from
+everything it can test. Start here.
+
+**Strict mode** is opt-in: `with: { hostile-inputs: true }`. On top of everything above it
+
+- feeds **NaN, Inf and ±1e9 V** into the inputs after the first 40 % of each run (things a buggy module upstream could
+  send yours), and
+- counts C++ that is **technically undefined but harmless on every real compiler** as a failure: signed integer
+  wrap-around, shifting negative numbers, NaN / Inf cast to int, and a member call through a null pointer that never
+  touches the object. With `threads: true`, every data race fails too, not just the dangerous ones.
+
+Most DSP code does some of these on purpose (fast fixed-point maths, lookup tables, Rack's own `approx.hpp`), and VCV's
+own plugins show findings in strict mode too. So **a red strict run is a hardening to-do list, not "your plugin is
+broken"**. Use it when you want to make modules bullet-proof against bad input, for example as a weekly job next to a
+normal-mode job on every push:
+
+```yaml
+jobs:
+  fuzz:                       # every push: must stay green
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: NoiZeeToyZ/vcv-fuzz-action@v1
+  strict:                     # weekly: hardening report, doesn't block anything
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: NoiZeeToyZ/vcv-fuzz-action@v1
+        with: { hostile-inputs: true, artifact-name: vcv-fuzz-logs-strict }
+```
+
+(add `schedule: [{ cron: '23 9 * * 1' }]` to the workflow's `on:` for the weekly run)
+
 ## More examples
 
 ```yaml
@@ -94,7 +133,7 @@ if you want to choose when to update.
 | `samples` | `100000` | Audio samples per module per pass (more = deeper and slower) |
 | `seed` | random | Fixed seed; use the one from a failed run to replay it |
 | `ui` | `true` | Also fuzz each module's panel, menus and browser preview |
-| `hostile-inputs` | `false` | Strict mode: NaN / Inf / ±1e9 V into inputs after the first 40 % of each run, and integer wrap-around, negative shifts and NaN/Inf-to-int casts count as failures (most plugins, VCV's own included, do these somewhere, so expect findings) |
+| `hostile-inputs` | `false` | Strict mode: NaN / Inf / ±1e9 V into inputs after the first 40 % of each run, and integer wrap-around, negative shifts, NaN/Inf-to-int casts and harmless member calls through null pointers count as failures (most plugins, VCV's own included, do these somewhere, so expect findings; see *Normal mode vs strict mode*) |
 | `patch` | `true` | After the solo run, put each module in small patches run by Rack's real engine: partners from the same plugin left and right (so expanders connect), real cables between them and back into itself, partners moved / removed / re-added, patch cleared and rebuilt, state pasted, sample rate 8–768 kHz, engine thread count 1–4, and soak runs (seconds of audio with clocks on free inputs) |
 | `threads` | `false` | Also run a ThreadSanitizer pass: Rack's audio thread and UI thread at once (knob changes, save, load, reset, drawing, mouse) to find timing bugs. A race that can corrupt memory (std:: containers / strings, frees, accesses wider than 8 bytes) fails; word-sized races (a panel reading a float process() writes) show as ⚠️ warnings; strict mode fails on every race |
 | `timeout` | `600` | Seconds per module per pass before it counts as a hang |
@@ -117,7 +156,7 @@ UI pass). The last 40 actions before a crash are in the log.
 - The plugin must build with clang on Linux using the Rack SDK's `plugin.mk` (most do). The action passes the sanitizer
   flags through Rack's `EXTRA_FLAGS` / `EXTRA_LDFLAGS` and drops `-static-libstdc++` / `-static-libgcc` from its own SDK
   copy (one shared sanitizer runtime).
-- Not checked by default (strict mode turns them on): signed integer wrap-around, left shifts of negative values and NaN/Inf-to-int casts, which DSP code does on purpose all over. Memory errors, out-of-range indexes, null pointers, bad bool/enum values and NaN outputs are always checked. Rack's audio drivers and real MIDI devices are not exercised (the computer-keyboard and gamepad MIDI drivers are registered, as in Rack), and in the normal passes the audio thread and UI run on one thread (turn on `threads: true` for a ThreadSanitizer pass that runs them at once), so without it true data races
+- Not checked by default (strict mode turns them on): signed integer wrap-around, left shifts of negative values, NaN/Inf-to-int casts and member calls through a null pointer that never touch the object, which real code does on purpose or harmlessly all over. Memory errors, out-of-range indexes, real null-pointer reads and writes (they crash), bad bool/enum values and NaN outputs are always checked. Rack's audio drivers and real MIDI devices are not exercised (the computer-keyboard and gamepad MIDI drivers are registered, as in Rack), and in the normal passes the audio thread and UI run on one thread (turn on `threads: true` for a ThreadSanitizer pass that runs them at once), so without it true data races
   between them are not found.
 
 ## Security
