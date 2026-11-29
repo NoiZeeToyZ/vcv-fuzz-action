@@ -128,10 +128,12 @@ sed -i 's/[[:space:]]*-static-libstdc++//g; s/[[:space:]]*-static-libgcc//g; s/[
 # shift-base (left shift of a negative / overflowing value) is left out: DSP code does it on purpose everywhere (Mutable
 # Instruments' eurorack code, Rack's approx.hpp), every compiler does the obvious thing, and C++20 defines it (wide test,
 # Nov 29 2026: it was most of AudibleInstruments' noise). Memory errors, other UB, NaN outputs: all still checked.
-SAN="-fsanitize=address,undefined -fno-sanitize=shift-base -fno-omit-frame-pointer -g -O1"
-# float -> int casts of NaN / Inf (fast pow / lookup approximations everywhere: Befaco's OWL lib, VCV's own VCO2) only in
-# strict mode; an index that then really reads out of range is still caught by ASan in the normal mode.
-[ "$HOSTILE" = true ] || SAN="$SAN -fno-sanitize=float-cast-overflow"
+SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
+# Strict mode only (hostile-inputs: true): UB that DSP code commits on purpose and every compiler handles the obvious way:
+# fixed-point wrap-around (signed-integer-overflow: Mutable Instruments' stmlib), shifts of negatives (shift-base, defined
+# since C++20), NaN / Inf -> int in fast pow / lookup code (float-cast-overflow: Befaco's OWL lib, VCV's VCO2). An index
+# that then really reads out of range, and every memory error, is still caught in the normal mode (wide test, Nov 29 2026).
+[ "$HOSTILE" = true ] || SAN="$SAN -fno-sanitize=shift-base,signed-integer-overflow,float-cast-overflow"
 
 # ---- harness ----
 echo "::group::build fuzz harness ($(clang++ --version | head -1))"

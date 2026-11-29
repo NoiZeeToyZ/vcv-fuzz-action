@@ -219,7 +219,16 @@ struct UiFuzz {
 
 static void uiSetup() {   // as Rack's standalone does (window::init / Scene / Window are Rack internals: clang allows them)
 	ui::init();
-	window::init();
+	// the X server under xvfb-run can refuse one connection now and then ("Could not initialize GLFW", wide test Nov 29
+	// 2026): try a few times; still nothing = exit 6, reported as SKIP (the display's fault, not the plugin's)
+	for (int k = 0; ; k++) {
+		try { window::init(); break; }
+		catch (std::exception& e) {
+			fprintf(stderr, "UI setup try %d: %s\n", k + 1, e.what());
+			if (k >= 3) _exit(6);
+			usleep(700000);
+		}
+	}
 	APP->history = new history::State;
 	APP->event = new widget::EventState;
 	APP->scene = new app::Scene;
@@ -472,6 +481,7 @@ int main(int argc, char** argv) {
 		int st = 0;
 		waitpid(pid, &st, 0);
 		if (WIFEXITED(st) && WEXITSTATUS(st) == 0) { printf("PASS %s\n", model->slug.c_str()); pass++; }
+		else if (WIFEXITED(st) && WEXITSTATUS(st) == 6) printf("SKIP %s (the UI could not start: X display)\n", model->slug.c_str());
 		else {
 			const char* why = "crash";
 			if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) why = "timeout";
