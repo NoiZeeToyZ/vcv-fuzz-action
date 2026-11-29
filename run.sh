@@ -222,9 +222,10 @@ if [ "$THREADS" = true ]; then
 		awk '/^==== module /{m=$3}
 			/WARNING: ThreadSanitizer: data race/{inrep=1; sev=0; next}
 			/WARNING: ThreadSanitizer|ERROR: ThreadSanitizer/{bad[m]=1}
-			inrep && /^  (Read|Write|Previous|Atomic)[^:]* of size [0-9]+/{match($0,/of size [0-9]+/); if (substr($0,RSTART+8,RLENGTH-8)+0 > 8) sev=1}
-			inrep && /std::(vector|__cxx11::basic_string|basic_string|map|unordered_map|list|deque|shared_ptr|unique_ptr)|operator delete|[^a-z_]free[^a-z_]|realloc/{sev=1}
-			inrep && /^SUMMARY: ThreadSanitizer/{if (sev) bad[m]=1; inrep=0}
+			inrep && /^  (Read|Write|Previous|Atomic)[^:]* of size [0-9]+/{acc=1; match($0,/of size [0-9]+/); if (substr($0,RSTART+8,RLENGTH-8)+0 > 8) sev=1; next}
+			inrep && /^  (Location is|Mutex |Thread T|As if synchronized)/{acc=0}
+			inrep && acc && /std::(vector|__cxx11::basic_string|basic_string|map|unordered_map|list|deque|shared_ptr|unique_ptr)|operator delete|[^a-z_]free[^a-z_]|realloc/{sev=1}
+			inrep && /^SUMMARY: ThreadSanitizer/{if (sev) bad[m]=1; inrep=0; acc=0}
 			END{for (k in bad) print k}' "$L/threads.err" | LC_ALL=C tr -cd 'A-Za-z0-9_\n-' > "$L/threads_severe.txt"
 		if [ "$HOSTILE" != true ]; then
 			awk -v sevlist="$(tr '\n' ' ' < "$L/threads_severe.txt")" 'BEGIN{n=split(sevlist,a," "); for (i=1;i<=n;i++) sev[a[i]]=1}

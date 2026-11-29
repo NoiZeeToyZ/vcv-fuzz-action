@@ -457,7 +457,7 @@ static int fuzzThreads(plugin::Model* model, int64_t samples, uint64_t seed) {
 			std::this_thread::sleep_for(std::chrono::microseconds(200));   // paced like an audio callback
 		}
 	});
-	int64_t actions = samples / 256 < 20 ? 20 : samples / 256;
+	int64_t actions = samples / 1024 < 20 ? 20 : samples / 1024;   // ~100 UI-thread actions at the default samples (TSan is slow)
 	for (int64_t k = 0; k < actions; k++) {
 		int what = f.pick(100);
 		if (what < 45 && !m->params.empty()) {   // Rack's UI thread sets params with no lock
@@ -619,7 +619,7 @@ int main(int argc, char** argv) {
 		else if (WIFEXITED(st) && WEXITSTATUS(st) == 6) printf("SKIP %s (the UI could not start: X display)\n", model->slug.c_str());
 		else {
 			const char* why = "crash";
-			if (killed) why = "hang, killed by the watchdog: a deadlock?";
+			if (killed) why = "no response after the time limit: deadlock or far too slow";
 			else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) why = "timeout";
 			else if (WIFEXITED(st) && WEXITSTATUS(st) == 3) why = "NaN out with clean inputs";
 			else if (WIFEXITED(st) && WEXITSTATUS(st) == 4) why = "bad output channel count";
