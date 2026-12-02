@@ -1,5 +1,7 @@
 # Fuzzy Wuzzy Bear
 
+[![Support NoiZee ToyZ](https://img.shields.io/badge/%E2%99%A5%20Support-NoiZee%20ToyZ-ff8a1e)](https://donate.stripe.com/3cIaEX3c8cro4CY5AN4sE00)
+
 **The module fuzzer for VCV Rack** (GitHub Action; until v1.2 listed as *Module Fuzzer for VCV Rack*).
 
 Fuzz **every module** of your VCV Rack 2 plugin on every push: the plugin is built with **clang + AddressSanitizer +
