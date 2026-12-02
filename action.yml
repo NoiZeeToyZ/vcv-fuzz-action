@@ -14,7 +14,7 @@ inputs:
   rack-sdk-version:
     description: 'VCV Rack SDK version to build and fuzz against (Linux x64 SDK from vcvrack.com).'
     required: false
-    default: '2.6.4'
+    default: '2.6.6'
   samples:
     description: 'Audio samples per module per pass (more = deeper, slower).'
     required: false
